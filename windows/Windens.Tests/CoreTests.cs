@@ -162,4 +162,129 @@ public class CoreTests
         p.ReportFailure();
         Assert.NotEqual(code, p.CurrentCode);
     }
+
+    [Fact]
+    public void InstallScriptRunsOnlySystemProgramsByFullPath()
+    {
+        var script = new InstallScript(@"C:\Windows\system32", @"C:\Program Files\Windens", "WindensInput");
+        var install = script.Install((@"C:\Temp\a & b\s.exe", "Windens.Service.exe"), (@"C:\Temp\a & b\w.exe", "Windens.exe"));
+        Assert.StartsWith("/d /e:on /v:off /s /c \"", install);
+        Assert.Contains(@"binPath= ""\""C:\Program Files\Windens\Windens.Service.exe\"""" start= auto", install);
+        foreach (var arguments in new[] { install, script.Uninstall() })
+        {
+            // 実行するのは System32 のプログラムか cmd の組み込みコマンドだけで、コピー元は実行しない
+            var programs = System.Text.RegularExpressions.Regex.Matches(arguments, @"(?:[&|] |/c "")\(*""([^""]+)""").Select(m => m.Groups[1].Value).ToList();
+            Assert.NotEmpty(programs);
+            Assert.All(programs, p => Assert.StartsWith(@"C:\Windows\system32\", p));
+            Assert.Equal(0, arguments.Count(c => c == '"') % 2);
+            Assert.True(arguments.Length < 8000); // cmd の上限は 8191 文字
+        }
+        Assert.Throws<ArgumentException>(() => script.Install((@"C:\%TEMP%\s.exe", "s.exe")));
+    }
+
+    [Theory]
+    [InlineData("a/b.txt", @"a\b.txt")]
+    [InlineData("a:b\\c?.txt", "a_b_c_.txt")]
+    [InlineData("..\\..\\x", ".._.._x")]
+    [InlineData("con.txt/end. ", @"_con.txt\end__")]
+    [InlineData("か\u3099", "が")]
+    public void FileNamesBecomeValidOnWindows(string path, string expected) => Assert.Equal(expected, RemoteFileName.ToWindows(path));
+
+    [Theory]
+    [InlineData("../x")]
+    [InlineData("a/../../x")]
+    [InlineData("/x")]
+    [InlineData("a//x")]
+    [InlineData("")]
+    public void FileNamesCannotEscapeTheDestination(string path) =>
+        Assert.Throws<InvalidDataException>(() => RemoteFileName.ToWindows(path));
+
+    [Fact]
+    public void BuildsFileGroupDescriptor()
+    {
+        var time = new DateTimeOffset(2027, 1, 2, 3, 4, 5, TimeSpan.Zero);
+        var data = FileGroupDescriptor.Build([new("d", true, 0, time), new(@"d\x", false, 0x1_0000_0002, time)]);
+        Assert.Equal(4 + 2 * 592, data.Length);
+        Assert.Equal(2, BitConverter.ToInt32(data));
+        Assert.Equal(0x10u, BitConverter.ToUInt32(data, 4 + 36));
+        var second = 4 + 592;
+        Assert.Equal(0x80004064u, BitConverter.ToUInt32(data, second));
+        Assert.Equal(time.UtcDateTime, DateTime.FromFileTimeUtc(BitConverter.ToInt64(data, second + 56)));
+        Assert.Equal((1u, 2u), (BitConverter.ToUInt32(data, second + 64), BitConverter.ToUInt32(data, second + 68)));
+        Assert.Equal("d\\x\0", System.Text.Encoding.Unicode.GetString(data, second + 72, 8));
+    }
+
+    [Fact]
+    public async Task FileReaderHandlesSeeksAndRejectsShortData()
+    {
+        var content = new byte[RemoteFileReader.BlockSize * 3 + 10];
+        new Random(1).NextBytes(content);
+        var reader = new RemoteFileReader(content.Length, (o, n) => Task.FromResult(content.AsSpan((int)o, n).ToArray()));
+        foreach (var position in new[] { 0, RemoteFileReader.BlockSize * 3 - 5, 7, content.Length })
+        {
+            var buffer = new byte[RemoteFileReader.BlockSize + 100];
+            var n = await reader.ReadAsync(position, buffer);
+            Assert.Equal(Math.Min(buffer.Length, content.Length - position), n);
+            Assert.Equal(content.AsSpan(position, n).ToArray(), buffer[..n]);
+        }
+        var shrunk = new RemoteFileReader(10, (_, _) => Task.FromResult(new byte[3]));
+        await Assert.ThrowsAsync<IOException>(() => shrunk.ReadAsync(0, new byte[10]));
+    }
+
+    [Fact]
+    public async Task FileTransferFailsPendingRequestsOnClose()
+    {
+        var transfer = new FileTransfer(_ => Task.CompletedTask);
+        var waiting = transfer.ListAsync(1);
+        transfer.Close();
+        await Assert.ThrowsAsync<IOException>(() => waiting);
+        await Assert.ThrowsAsync<IOException>(() => transfer.ListAsync(1));
+    }
+
+    [Fact]
+    public async Task FileOffersServeOnlyWhatWasCopied()
+    {
+        var root = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            var folder = Path.Combine(root, "f");
+            var file = Path.Combine(folder, "sub", "a.txt");
+            var secret = Path.Combine(root, "secret");
+            Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+            File.WriteAllText(secret, "secret");
+            File.WriteAllText(file, "hello");
+            File.CreateSymbolicLink(Path.Combine(folder, "link"), secret);
+            using var offers = new FileOffers();
+
+            async Task<byte[]?> Ask(FrameType type, params uint[] values)
+            {
+                var payload = values.SelectMany(v => BitConverter.GetBytes(System.Net.IPAddress.HostToNetworkOrder((int)v))).ToArray();
+                using var data = new MemoryStream();
+                var status = 0;
+                await offers.HandleAsync(new Frame(type, payload), f => { status = f[9]; data.Write(f, 10, f.Length - 10); return Task.CompletedTask; });
+                return status == 1 ? data.ToArray() : null;
+            }
+
+            var first = offers.Add([folder]);
+            Assert.Null(await Ask(FrameType.FileRead, 1, first, 2, 0, 0, 5)); // 一覧を取る前
+            var list = System.Text.Encoding.UTF8.GetString((await Ask(FrameType.FileList, 1, first))!);
+            Assert.Contains("f/sub/a.txt", list);
+            Assert.DoesNotContain("link", list);
+            Assert.Equal("ello"u8.ToArray(), await Ask(FrameType.FileRead, 1, first, 2, 0, 1, 100));
+            Assert.Null(await Ask(FrameType.FileRead, 1, first, 1, 0, 0, 5)); // フォルダ
+            Assert.Null(await Ask(FrameType.FileRead, 1, first, 9, 0, 0, 5));
+            File.Delete(file);
+            File.CreateSymbolicLink(file, secret);
+            Assert.Null(await Ask(FrameType.FileRead, 1, first, 2, 0, 0, 5)); // リンクへの差し替え
+
+            var second = offers.Add([secret]);
+            Assert.NotNull(await Ask(FrameType.FileList, 1, first)); // 貼り付けの途中
+            var third = offers.Add([folder]);
+            Assert.Null(await Ask(FrameType.FileList, 1, second)); // 使われないまま置き換えられた
+            offers.Clear();
+            Assert.Null(await Ask(FrameType.FileList, 1, third));
+            await Assert.ThrowsAsync<InvalidDataException>(() => Ask(FrameType.FileRead, 1, third, 0, 0, 0, uint.MaxValue));
+        }
+        finally { Directory.Delete(root, true); }
+    }
 }

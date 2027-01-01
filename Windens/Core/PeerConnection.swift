@@ -26,8 +26,23 @@ nonisolated final class PeerConnection: @unchecked Sendable {
         case ready(serverID: String, name: String, newKey: Data?)
         case monitors([WinMonitor])
         case clipboard(ClipboardContent)
+        case fileRequest(FileRequest)
+        /// Windows でファイルがコピーされた。
+        case fileOffer(UInt32)
         case closed(Failure)
     }
+
+    struct FileUnavailable: Error {}
+
+    private struct PendingFile {
+        var limit: Int
+        var data = Data()
+        var lastProgress = DispatchTime.now()
+        var done: CheckedContinuation<Data, Error>
+    }
+
+    /// OneDrive からの取り寄せなどを待つ。
+    private static let fileTimeout = 60.0
 
     private let queue = DispatchQueue(label: "windens.peer", qos: .userInteractive)
     private let credential: Credential
@@ -48,7 +63,11 @@ nonisolated final class PeerConnection: @unchecked Sendable {
     private var timer: DispatchSourceTimer?
     private var incoming = ClipboardReceiver()
     private var outgoing: (content: ClipboardContent, offset: Int)?
+    private var fileReplies: [(id: UInt32, data: Data, offset: Int)] = []
+    private var sentFileLast = false
     private var isSendingChunk = false
+    private var pendingFiles: [UInt32: PendingFile] = [:]
+    private var nextFileRequest: UInt32 = 1
 
     init(host: String, port: UInt16, credential: Credential, clientID: String, clientName: String,
          onEvent: @escaping @Sendable (Event) -> Void) {
@@ -120,11 +139,93 @@ nonisolated final class PeerConnection: @unchecked Sendable {
         }
     }
 
+    /// ファイルがコピーされたことだけを伝える。名前や中身は、貼り付けられたときに要求される。
+    func sendFileOffer(_ id: UInt32) {
+        queue.async { [self] in
+            guard isReady else { return }
+            outgoing = nil // 送信中だったものより新しい
+            sendFrame(Wire.frame(.fileOffer, Wire.int32(id)))
+        }
+    }
+
+    /// 要求された内容を返す。応じられないときは nil。
+    func reply(to request: FileRequest, _ data: Data?) {
+        queue.async { [self] in
+            guard isReady else { return }
+            guard let data else { return sendFrame(Wire.frame(.fileData, Wire.int32(request.id) + [2])) }
+            fileReplies.append((request.id, data, 0))
+            sendNextChunk()
+        }
+    }
+
+    /// Windows でコピーされたファイルの一覧を取り寄せる。
+    func listFiles(offer: UInt32) async throws -> Data {
+        try await requestFile(.fileList, offer, Data(), limit: ClipboardContent.maxSize)
+    }
+
+    func readFile(offer: UInt32, index: Int, offset: Int64, length: Int) async throws -> Data {
+        try await requestFile(.fileRead, offer, Wire.int32(index) + Wire.int64(offset) + Wire.int32(length), limit: length)
+    }
+
+    private func requestFile(_ type: FrameType, _ offer: UInt32, _ body: Data, limit: Int) async throws -> Data {
+        try await withCheckedThrowingContinuation { done in
+            queue.async { [self] in
+                guard isReady else { return done.resume(throwing: FileUnavailable()) }
+                let id = nextFileRequest
+                nextFileRequest &+= 1
+                pendingFiles[id] = PendingFile(limit: limit, done: done)
+                sendFrame(Wire.frame(type, Wire.int32(id) + Wire.int32(offer) + body))
+            }
+        }
+    }
+
+    private func receiveFile(_ payload: Data) throws {
+        let bytes = [UInt8](payload)
+        guard bytes.count >= 5 else { throw FileRequest.Malformed() }
+        let id = bytes[..<4].reduce(0) { $0 << 8 | UInt32($1) }
+        guard let pending = pendingFiles[id] else { return } // 待つのをやめた後に届いたもの
+        guard bytes[4] <= 1 else {
+            pendingFiles[id] = nil
+            return pending.done.resume(throwing: FileUnavailable())
+        }
+        guard pending.data.count + bytes.count - 5 <= pending.limit else { throw FileRequest.Malformed() }
+        pendingFiles[id]?.data.append(contentsOf: bytes[5...])
+        pendingFiles[id]?.lastProgress = .now()
+        if bytes[4] == 1, let finished = pendingFiles.removeValue(forKey: id) { finished.done.resume(returning: finished.data) }
+    }
+
+    private func failFiles(where isFailed: (PendingFile) -> Bool) {
+        for (id, pending) in pendingFiles where isFailed(pending) {
+            pendingFiles[id] = nil
+            pending.done.resume(throwing: FileUnavailable())
+        }
+    }
+
+    private func nextChunk() -> Data? {
+        // 両方あるときは交互に送る
+        if !sentFileLast, let frame = nextFileChunk() { sentFileLast = true; return frame }
+        if let frame = nextClipboardChunk() { sentFileLast = false; return frame }
+        return nextFileChunk()
+    }
+
+    private func nextClipboardChunk() -> Data? {
+        guard let (content, offset) = outgoing else { return nil }
+        guard let frame = content.chunkFrame(at: offset) else { outgoing = nil; return nil }
+        outgoing?.offset = offset + ClipboardContent.chunkSize
+        return frame
+    }
+
+    private func nextFileChunk() -> Data? {
+        guard let (id, data, offset) = fileReplies.first else { return nil }
+        let chunk = data.dropFirst(offset).prefix(ClipboardContent.chunkSize)
+        let isLast = offset + chunk.count == data.count
+        if isLast { fileReplies.removeFirst() } else { fileReplies[0].offset += chunk.count }
+        return Wire.frame(.fileData, Wire.int32(id) + [isLast ? 1 : 0] + chunk)
+    }
+
     /// 1 つ送り終えるたびに次を送る。一度に積むと、その後の入力が待たされる。
     private func sendNextChunk() {
-        guard !isSendingChunk, !isClosed, let (content, offset) = outgoing else { return }
-        guard let frame = content.chunkFrame(at: offset) else { outgoing = nil; return }
-        outgoing?.offset = offset + ClipboardContent.chunkSize
+        guard !isSendingChunk, !isClosed, let frame = nextChunk() else { return }
         isSendingChunk = true
         connection.send(content: frame, completion: .contentProcessed { [weak self] error in
             guard let self else { return }
@@ -145,6 +246,8 @@ nonisolated final class PeerConnection: @unchecked Sendable {
         let silence = Double(DispatchTime.now().uptimeNanoseconds - lastReceived.uptimeNanoseconds) / 1e9
         if silence > (isReady ? 4 : 10) { return close(.timedOut) }
         if isReady { sendFrame(Wire.frame(.ping)) }
+        let now = DispatchTime.now().uptimeNanoseconds
+        failFiles { Double(now - $0.lastProgress.uptimeNanoseconds) / 1e9 > Self.fileTimeout }
     }
 
     private func sendFrame(_ data: Data) {
@@ -176,6 +279,12 @@ nonisolated final class PeerConnection: @unchecked Sendable {
         case .clipboardData where isReady:
             if let content = try incoming.append(frame.payload) { onEvent(.clipboard(content)) }
             return
+        case .fileList where isReady: return onEvent(.fileRequest(try FileRequest(list: frame.payload)))
+        case .fileRead where isReady: return onEvent(.fileRequest(try FileRequest(read: frame.payload)))
+        case .fileOffer where isReady:
+            guard frame.payload.count == 4 else { throw FileRequest.Malformed() }
+            return onEvent(.fileOffer(frame.payload.reduce(0) { $0 << 8 | UInt32($1) }))
+        case .fileData where isReady: return try receiveFile(frame.payload)
         case .json: break
         default: return
         }
@@ -233,6 +342,7 @@ nonisolated final class PeerConnection: @unchecked Sendable {
         isReady = false
         timer?.cancel()
         timer = nil
+        failFiles { _ in true }
         connection.stateUpdateHandler = nil
         connection.cancel()
     }

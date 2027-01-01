@@ -9,13 +9,18 @@ nonisolated final class ClipboardMonitor: @unchecked Sendable {
     private var changeCount = 0
     private var last: ClipboardContent?
     private var onChange: (@Sendable (ClipboardContent) -> Void)?
+    private var onFiles: (@Sendable ([URL]) -> Void)?
+    /// クリップボードに載せている、Windows のファイル。
+    private var stage: RemoteFileStage?
+    private var receiving = 0
 
     init(pasteboard: NSPasteboard = .general) { self.pasteboard = pasteboard }
 
     /// 開始した時点の内容は送らない。
-    func start(onChange: @escaping @Sendable (ClipboardContent) -> Void) {
+    func start(onChange: @escaping @Sendable (ClipboardContent) -> Void, onFiles: @escaping @Sendable ([URL]) -> Void) {
         queue.async { [self] in
             self.onChange = onChange
+            self.onFiles = onFiles
             guard timer == nil else { return }
             changeCount = pasteboard.changeCount
             let timer = DispatchSource.makeTimerSource(queue: queue)
@@ -31,8 +36,16 @@ nonisolated final class ClipboardMonitor: @unchecked Sendable {
             timer?.cancel()
             timer = nil
             onChange = nil
+            onFiles = nil
             last = nil
+            withdrawFiles()
         }
+    }
+
+    /// 終了するときに呼ぶ。中身を取り寄せられない仮のファイルを残さない。
+    func stopAndWait() {
+        stop()
+        queue.sync {}
     }
 
     /// コピー直後に Windows へ移ったとき、次の確認を待たずに送る。
@@ -43,6 +56,7 @@ nonisolated final class ClipboardMonitor: @unchecked Sendable {
     func set(_ content: ClipboardContent) {
         queue.async { [self] in
             guard timer != nil else { return }
+            replaceStage(nil)
             switch content.kind {
             case .text:
                 guard let text = String(data: content.data, encoding: .utf8) else { return }
@@ -58,20 +72,73 @@ nonisolated final class ClipboardMonitor: @unchecked Sendable {
         }
     }
 
+    /// Windows でコピーされたファイルを載せる。用意している間に別のものがコピーされたら、そちらを優先する。
+    func setFiles(_ prepare: @escaping @Sendable () async -> RemoteFileStage?) {
+        queue.async { [self] in
+            guard timer != nil else { return }
+            receiving += 1
+            let current = receiving, count = pasteboard.changeCount
+            Task { [self] in
+                guard let stage = await prepare() else { return }
+                self.queue.async { [self] in
+                    guard timer != nil, receiving == current, pasteboard.changeCount == count else { return stage.retire() }
+                    replaceStage(stage)
+                    // ほかの Apple 製品と共有するために、すぐ中身が読み取られるのを避ける
+                    pasteboard.prepareForNewContents(with: .currentHostOnly)
+                    pasteboard.writeObjects(stage.roots as [NSURL])
+                    changeCount = pasteboard.changeCount
+                    last = nil
+                }
+            }
+        }
+    }
+
+    private func replaceStage(_ new: RemoteFileStage?) {
+        stage?.retire()
+        stage = new
+    }
+
+    /// もう取り寄せられないので取り下げる。
+    private func withdrawFiles() {
+        receiving += 1
+        guard let stage else { return }
+        if pasteboard.changeCount == changeCount { pasteboard.clearContents() }
+        stage.close()
+        self.stage = nil
+    }
+
     private func check() {
         guard let onChange, pasteboard.changeCount != changeCount else { return }
         changeCount = pasteboard.changeCount
+        replaceStage(nil)
+        if let urls = readFiles() {
+            last = nil // この後、前と同じ内容がコピーされても送る
+            onFiles?(urls)
+            return
+        }
         // クリップボード管理ソフトなどが同じ内容を書き直しても、送り返さない
         guard let content = read(), content.isSendable, content != last else { return }
         last = content
         onChange(content)
     }
 
-    private func read() -> ClipboardContent? {
+    /// 読み取ってよい内容の種類。パスワード管理ソフトなどが、記録しないでほしいという印 (nspasteboard.org) を付けていれば空。
+    private var readableTypes: Set<String> {
         let types = Set((pasteboard.types ?? []).map(\.rawValue))
-        // パスワード管理ソフトなどが付ける、記録しないでほしいという印 (nspasteboard.org)
-        let hidden: Set = ["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType"]
-        guard types.isDisjoint(with: hidden), !types.contains(NSPasteboard.PasteboardType.fileURL.rawValue) else { return nil }
+        return types.isDisjoint(with: ["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType"]) ? types : []
+    }
+
+    private func readFiles() -> [URL]? {
+        guard readableTypes.contains(NSPasteboard.PasteboardType.fileURL.rawValue),
+              let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [NSURL]
+        else { return nil }
+        let paths = urls.compactMap { $0.filePathURL }.filter { !RemoteFileStage.contains($0) }
+        return paths.isEmpty ? nil : paths
+    }
+
+    private func read() -> ClipboardContent? {
+        let types = readableTypes
+        guard !types.isEmpty, !types.contains(NSPasteboard.PasteboardType.fileURL.rawValue) else { return nil }
         if let text = pasteboard.string(forType: .string), !text.isEmpty { return .text(text) }
         if let png = pasteboard.data(forType: .png) { return ClipboardContent(kind: .png, data: png) }
         guard let tiff = pasteboard.data(forType: .tiff),

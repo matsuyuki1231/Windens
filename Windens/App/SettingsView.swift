@@ -102,7 +102,7 @@ struct SettingsView: View {
         } header: {
             Text("Windowsでのキー割り当て")
         } footer: {
-            Text("Windowsの操作中に⌘⇧4または⌃⌘⇧4を押すと、Windowsのスクリーンショット(Win+Shift+S)になります。")
+            Text("Windowsの操作中に⌘⇧4または⌃⌘⇧4を押すと、Windowsのスクリーンショット(Win+Shift+S)になります。⌘⌫はDeleteになります。")
         }
     }
 
@@ -112,10 +112,13 @@ struct SettingsView: View {
             if model.preferences.sharesClipboard, model.clipboardDenied {
                 Label("Macのコピー内容を読み取れません。「システム設定 > プライバシーとセキュリティ」で、Windensにほかのアプリからのペーストを許可してください。", systemImage: "hand.raised")
             }
+            if let error = model.fileError {
+                Label(error, systemImage: "exclamationmark.triangle")
+            }
         } header: {
             Text("クリップボード")
         } footer: {
-            Text("接続中にコピーしたテキストと画像を、もう一方でも貼り付けられます。ファイルには対応していません。")
+            Text("接続中にコピーしたテキストと画像を、もう一方でも貼り付けられます。FinderとWindowsのエクスプローラーの間では、ファイルやフォルダも貼り付けられます。")
         }
     }
 

@@ -9,6 +9,7 @@ nonisolated enum FrameType: UInt8, Sendable {
     case json = 0x01, ping = 0x02, pong = 0x03
     case enter = 0x10, leave = 0x11, mouseMove = 0x12, mouseButton = 0x13, wheel = 0x14, key = 0x15
     case clipboardStart = 0x20, clipboardData = 0x21
+    case fileOffer = 0x30, fileList = 0x31, fileRead = 0x32, fileData = 0x33
 }
 
 nonisolated struct WinMonitor: Codable, Equatable, Identifiable, Sendable {
@@ -70,6 +71,14 @@ nonisolated enum Wire {
 
     static func int32(_ value: Int) -> Data {
         withUnsafeBytes(of: Int32(clamping: value).bigEndian) { Data($0) }
+    }
+
+    static func int32(_ value: UInt32) -> Data {
+        withUnsafeBytes(of: value.bigEndian) { Data($0) }
+    }
+
+    static func int64(_ value: Int64) -> Data {
+        withUnsafeBytes(of: value.bigEndian) { Data($0) }
     }
 
     static func frame(_ type: FrameType, _ payload: Data = Data()) -> Data {

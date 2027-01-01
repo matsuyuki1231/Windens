@@ -19,6 +19,10 @@ public enum FrameType : byte
     Key = 0x15,
     ClipboardStart = 0x20,
     ClipboardData = 0x21,
+    FileOffer = 0x30,
+    FileList = 0x31,
+    FileRead = 0x32,
+    FileData = 0x33,
 }
 
 public readonly record struct Frame(FrameType Type, byte[] Payload);

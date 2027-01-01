@@ -138,6 +138,21 @@ private func above(_ monitors: [WinMonitor] = [monitor("1", 0, 0, 1920, 1080, pr
         #expect(down.isEmpty && !winReleasedEarly)
     }
 
+    @Test(arguments: WinModifier.allCases) func deleteIsPressedAloneAndCommandIsRestored(command: WinModifier) {
+        let held: Set<WinKey> = [command.key(right: false)]
+        let inputs = DeleteShortcut.inputs(command: held)
+        var down = held
+        for (index, input) in inputs.enumerated() {
+            guard case .key(let key, let isDown) = input else { continue }
+            if key == .extended(0x53), isDown { #expect(down.isEmpty) }
+            // ⌘ の割り当てを離す直前に別のキーを挟まないと、スタートメニューなどが開く
+            if held.contains(key), !isDown, command != .control { #expect(index > 0 && inputs[index - 1] == .key(.virtual(0xE8), down: false)) }
+            if isDown { #expect(down.insert(key).inserted) } else { #expect(down.remove(key) != nil) }
+        }
+        #expect(down == held)
+        #expect(command == .control || inputs.last == .key(.virtual(0xE8), down: false))
+    }
+
     @Test func reassemblesClipboardAndRejectsOverflow() throws {
         var r = ClipboardReceiver()
         #expect(try r.append(Data([1])) == nil)
@@ -147,6 +162,91 @@ private func above(_ monitors: [WinMonitor] = [monitor("1", 0, 0, 1920, 1080, pr
         try r.start(Data([1, 0, 0, 0, 1]))
         #expect(throws: ClipboardReceiver.Malformed.self) { _ = try r.append(Data([1, 2])) }
         #expect(throws: ClipboardReceiver.Malformed.self) { try r.start(Data([2, 0x7F, 0, 0, 0])) }
+    }
+
+    @Test func fileOffersServeOnlyWhatWasCopied() async throws {
+        let base = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: base.appending(path: "f/sub"), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        try Data("secret".utf8).write(to: base.appending(path: "secret"))
+        try Data("hello".utf8).write(to: base.appending(path: "f/sub/a.txt"))
+        try FileManager.default.createSymbolicLink(at: base.appending(path: "f/link"), withDestinationURL: base.appending(path: "secret"))
+
+        let offers = FileOffers()
+        func ask(_ type: [UInt32]) async throws -> Data? {
+            let payload = type.map(Wire.int32).reduce(Data(), +)
+            let request = type.count == 2 ? try FileRequest(list: payload) : try FileRequest(read: payload)
+            return await withCheckedContinuation { c in offers.handle(request) { c.resume(returning: $0) } }
+        }
+        let first = offers.add([base.appending(path: "f")])
+        #expect(try await ask([1, first, 2, 0, 0, 5]) == nil) // 一覧を取る前
+        let list = String(decoding: try #require(try await ask([1, first])), as: UTF8.self)
+        #expect(list.contains("a.txt") && !list.contains("link"))
+        #expect(try await ask([1, first, 2, 0, 1, 100]) == Data("ello".utf8))
+        #expect(try await ask([1, first, 1, 0, 0, 5]) == nil) // フォルダ
+        #expect(try await ask([1, first, 9, 0, 0, 5]) == nil)
+        // 読み取る前にリンクへ差し替えられても、先は読まない
+        try FileManager.default.removeItem(at: base.appending(path: "f/sub/a.txt"))
+        try FileManager.default.createSymbolicLink(at: base.appending(path: "f/sub/a.txt"), withDestinationURL: base.appending(path: "secret"))
+        #expect(try await ask([1, first, 2, 0, 0, 5]) == nil)
+
+        let second = offers.add([base.appending(path: "secret")])
+        #expect(try await ask([1, first]) != nil) // 貼り付けの途中
+        let third = offers.add([base.appending(path: "f")])
+        #expect(try await ask([1, second]) == nil) // 使われないまま置き換えられた
+        offers.clear()
+        #expect(try await ask([1, third]) == nil)
+        #expect(throws: FileRequest.Malformed.self) { _ = try FileRequest(read: Data(repeating: 0xFF, count: 24)) }
+    }
+
+    private func coordinatedRead(_ url: URL) async -> Data? {
+        await withCheckedContinuation { c in
+            DispatchQueue.global().async {
+                var data: Data?, error: NSError?
+                NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &error) { data = try? Data(contentsOf: $0) }
+                c.resume(returning: data)
+            }
+        }
+    }
+
+    @Test func stagedFilesAreFilledWhenRead() async throws {
+        let content = Data((0..<1_000_000).map { UInt8(truncatingIfNeeded: $0 &* 7 &+ $0 >> 8) })
+        let listing = Data(#"{"files":[{"path":"d","dir":true,"size":0,"modified":0},{"path":"d/a","dir":false,"size":1000000,"modified":1000},{"path":"b","dir":false,"size":5,"modified":0},{"path":"c","dir":false,"size":9,"modified":0},{"path":"e","dir":false,"size":0,"modified":0}]}"#.utf8)
+        let stage = try await RemoteFileStage.make(listing: listing) { index, offset, length in
+            switch index {
+            case 1: content.subdata(in: Int(offset)..<Int(offset) + length)
+            case 2: Data("hello".utf8)
+            default: Data("short".utf8) // 途中で短くなったファイル
+            }
+        }
+        #expect(stage.roots.map(\.lastPathComponent) == ["d", "b", "c", "e"])
+        #expect(RemoteFileStage.contains(stage.roots[0]))
+        // 読めないファイルは、macOS がほかのアプリのクリップボードから隠してしまう
+        #expect(stage.roots.allSatisfy { access($0.path, R_OK) == 0 })
+        let file = stage.roots[0].appending(path: "a")
+        #expect(await coordinatedRead(file) == content)
+        #expect(try FileManager.default.attributesOfItem(atPath: file.path)[.modificationDate] as? Date == Date(timeIntervalSince1970: 1000))
+        #expect(await coordinatedRead(stage.roots[1]) == Data("hello".utf8))
+        #expect(try Data(contentsOf: stage.roots[1]) == Data("hello".utf8))
+        #expect(await coordinatedRead(stage.roots[2]) == nil)
+        #expect(!FileManager.default.fileExists(atPath: stage.roots[2].path))
+        #expect(await coordinatedRead(stage.roots[3]) == Data())
+        stage.close()
+        #expect(!FileManager.default.fileExists(atPath: stage.roots[0].path))
+    }
+
+    /// 登録が終わる前に公開すると、最初の方のファイルが空のままコピーされる。
+    @Test func everyStagedFileIsWatchedOnceReady() async throws {
+        let files = (0..<300).map { #"{"path":"d/\#($0)","dir":false,"size":1,"modified":0}"# }.joined(separator: ",")
+        let listing = Data(#"{"files":[{"path":"d","dir":true,"size":0,"modified":0},\#(files)]}"#.utf8)
+        let stage = try await RemoteFileStage.make(listing: listing) { _, _, _ in Data("x".utf8) }
+        defer { stage.close() }
+        for i in 0..<300 { #expect(await coordinatedRead(stage.roots[0].appending(path: "\(i)")) == Data("x".utf8)) }
+    }
+
+    @Test(arguments: ["../x", "/x", "a//x", "", ".", "a/../../x", "missing/x"]) func stageRejectsPathsOutside(path: String) async {
+        let listing = Data(#"{"files":[{"path":"\#(path)","dir":false,"size":1,"modified":0}]}"#.utf8)
+        await #expect(throws: RemoteFileStage.Failure.self) { _ = try await RemoteFileStage.make(listing: listing) { _, _, _ in Data() } }
     }
 
     @Test func rejectsHugeFrames() {
