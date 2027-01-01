@@ -199,6 +199,55 @@ private func above(_ monitors: [WinMonitor] = [monitor("1", 0, 0, 1920, 1080, pr
         #expect(throws: FileRequest.Malformed.self) { _ = try FileRequest(read: Data(repeating: 0xFF, count: 24)) }
     }
 
+    private func coordinatedRead(_ url: URL) async -> Data? {
+        await withCheckedContinuation { c in
+            DispatchQueue.global().async {
+                var data: Data?, error: NSError?
+                NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &error) { data = try? Data(contentsOf: $0) }
+                c.resume(returning: data)
+            }
+        }
+    }
+
+    @Test func stagedFilesAreFilledWhenRead() async throws {
+        let content = Data((0..<1_000_000).map { UInt8(truncatingIfNeeded: $0 &* 7 &+ $0 >> 8) })
+        let listing = Data(#"{"files":[{"path":"d","dir":true,"size":0,"modified":0},{"path":"d/a","dir":false,"size":1000000,"modified":1000},{"path":"b","dir":false,"size":5,"modified":0},{"path":"c","dir":false,"size":9,"modified":0},{"path":"e","dir":false,"size":0,"modified":0}]}"#.utf8)
+        let stage = try await RemoteFileStage.make(listing: listing) { index, offset, length in
+            switch index {
+            case 1: content.subdata(in: Int(offset)..<Int(offset) + length)
+            case 2: Data("hello".utf8)
+            default: Data("short".utf8) // 途中で短くなったファイル
+            }
+        }
+        #expect(stage.roots.map(\.lastPathComponent) == ["d", "b", "c", "e"])
+        #expect(RemoteFileStage.contains(stage.roots[0]))
+        #expect((try? Data(contentsOf: stage.roots[1])) == nil) // 待たずに読むと、空の中身ではなくエラーになる
+        let file = stage.roots[0].appending(path: "a")
+        #expect(await coordinatedRead(file) == content)
+        #expect(try FileManager.default.attributesOfItem(atPath: file.path)[.modificationDate] as? Date == Date(timeIntervalSince1970: 1000))
+        #expect(await coordinatedRead(stage.roots[1]) == Data("hello".utf8))
+        #expect(try Data(contentsOf: stage.roots[1]) == Data("hello".utf8))
+        #expect(await coordinatedRead(stage.roots[2]) == nil)
+        #expect(!FileManager.default.fileExists(atPath: stage.roots[2].path))
+        #expect(await coordinatedRead(stage.roots[3]) == Data())
+        stage.close()
+        #expect(!FileManager.default.fileExists(atPath: stage.roots[0].path))
+    }
+
+    /// 登録が終わる前に公開すると、最初の方のファイルが空のままコピーされる。
+    @Test func everyStagedFileIsWatchedOnceReady() async throws {
+        let files = (0..<300).map { #"{"path":"d/\#($0)","dir":false,"size":1,"modified":0}"# }.joined(separator: ",")
+        let listing = Data(#"{"files":[{"path":"d","dir":true,"size":0,"modified":0},\#(files)]}"#.utf8)
+        let stage = try await RemoteFileStage.make(listing: listing) { _, _, _ in Data("x".utf8) }
+        defer { stage.close() }
+        for i in 0..<300 { #expect(await coordinatedRead(stage.roots[0].appending(path: "\(i)")) == Data("x".utf8)) }
+    }
+
+    @Test(arguments: ["../x", "/x", "a//x", "", ".", "a/../../x", "missing/x"]) func stageRejectsPathsOutside(path: String) async {
+        let listing = Data(#"{"files":[{"path":"\#(path)","dir":false,"size":1,"modified":0}]}"#.utf8)
+        await #expect(throws: RemoteFileStage.Failure.self) { _ = try await RemoteFileStage.make(listing: listing) { _, _, _ in Data() } }
+    }
+
     @Test func rejectsHugeFrames() {
         var d = FrameDecoder()
         d.append(Data([0xFF, 0xFF, 0xFF, 0xFF, 1]))

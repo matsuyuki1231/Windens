@@ -25,9 +25,11 @@ internal sealed class WindowsClipboard : IClipboardBridge, IDisposable
     private readonly HwndSource _window;
     private readonly FileClipboard _files = new();
     private uint _ownSequence;
+    private uint _offeredSequence;
     private ClipboardContent? _last;
 
     public event Action<ClipboardContent>? Changed;
+    public event Action<IReadOnlyList<string>>? FilesCopied;
 
     public WindowsClipboard()
     {
@@ -88,6 +90,15 @@ internal sealed class WindowsClipboard : IClipboardBridge, IDisposable
         if (Changed is null || Native.GetClipboardSequenceNumber() == _ownSequence) return;
         try
         {
+            if (await RetryAsync(ReadFiles) is { } files)
+            {
+                var sequence = Native.GetClipboardSequenceNumber();
+                if (sequence == _offeredSequence) return; // 1 度のコピーで通知が続くことがある
+                _offeredSequence = sequence;
+                _last = null; // この後、前と同じ内容がコピーされても送る
+                FilesCopied?.Invoke(files);
+                return;
+            }
             if (await RetryAsync(Read) is not { IsSendable: true } content) return;
             // クリップボード管理ソフトなどが同じ内容を書き直しても、送り返さない
             if (_last is { } last && last.Kind == content.Kind && last.Data.AsSpan().SequenceEqual(content.Data)) return;
@@ -96,6 +107,10 @@ internal sealed class WindowsClipboard : IClipboardBridge, IDisposable
         }
         catch (Exception e) when (IsExpected(e)) { }
     }
+
+    private static IReadOnlyList<string>? ReadFiles() =>
+        Clipboard.GetDataObject() is { } data && !IsPrivate(data) && data.GetDataPresent(DataFormats.FileDrop)
+            && data.GetData(DataFormats.FileDrop) is string[] { Length: > 0 } paths ? paths : null;
 
     private static ClipboardContent? Read()
     {

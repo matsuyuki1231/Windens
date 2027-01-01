@@ -30,9 +30,16 @@ sealed class MemoryStore : IPairingStore
 sealed class EchoClipboard : IClipboardBridge
 {
     public event Action<ClipboardContent>? Changed;
+    public event Action<IReadOnlyList<string>>? FilesCopied;
     public void Set(ClipboardContent content)
     {
         Console.WriteLine($"clipboard {content.Kind} {content.Data.Length}");
+        // 「copy:パス」が届いたら、そのファイルが Windows 側でコピーされたことにする
+        if (content.Kind == ClipboardKind.Text && System.Text.Encoding.UTF8.GetString(content.Data) is var text && text.StartsWith("copy:"))
+        {
+            FilesCopied?.Invoke([text[5..]]);
+            return;
+        }
         Changed?.Invoke(content);
     }
 

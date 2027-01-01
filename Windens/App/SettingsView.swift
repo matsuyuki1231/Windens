@@ -112,10 +112,13 @@ struct SettingsView: View {
             if model.preferences.sharesClipboard, model.clipboardDenied {
                 Label("Macのコピー内容を読み取れません。「システム設定 > プライバシーとセキュリティ」で、Windensにほかのアプリからのペーストを許可してください。", systemImage: "hand.raised")
             }
+            if let error = model.fileError {
+                Label(error, systemImage: "exclamationmark.triangle")
+            }
         } header: {
             Text("クリップボード")
         } footer: {
-            Text("接続中にコピーしたテキストと画像を、もう一方でも貼り付けられます。MacのFinderでコピーしたファイルも、Windowsのエクスプローラーに貼り付けられます。")
+            Text("接続中にコピーしたテキストと画像を、もう一方でも貼り付けられます。FinderとWindowsのエクスプローラーの間では、ファイルやフォルダも貼り付けられます。")
         }
     }
 

@@ -18,10 +18,10 @@ MacがクライアントとしてTCP 45820番に接続し、TLS 1.2以上で通�
 | 0x15 | Key | Mac→Win | コード (uint16), フラグ (bit0 押下, bit1 拡張キー, bit2 仮想キーコード) |
 | 0x20 | ClipboardStart | 双方向 | 種類 (uint8: 1 テキスト, 2 PNG), 全体の長さ (uint32、最大32MiB) |
 | 0x21 | ClipboardData | 双方向 | 内容の断片。32KiBごとに分け、間に他のフレームを挟める |
-| 0x30 | FileOffer | Mac→Win | 提供番号 (uint32)。Macでファイルがコピーされた |
-| 0x31 | FileList | Win→Mac | 要求番号, 提供番号 (uint32) |
-| 0x32 | FileRead | Win→Mac | 要求番号, 提供番号, 一覧での位置 (uint32), 開始位置 (uint64), 長さ (uint32、最大1MiB) |
-| 0x33 | FileData | Mac→Win | 要求番号 (uint32), 状態 (uint8: 0 続きあり, 1 終わり, 2 失敗), 内容の断片 |
+| 0x30 | FileOffer | 双方向 | 提供番号 (uint32)。送った側でファイルがコピーされた |
+| 0x31 | FileList | 双方向 | 要求番号, 提供番号 (uint32) |
+| 0x32 | FileRead | 双方向 | 要求番号, 提供番号, 一覧での位置 (uint32), 開始位置 (uint64), 長さ (uint32、最大1MiB) |
+| 0x33 | FileData | 双方向 | 要求番号 (uint32), 状態 (uint8: 0 続きあり, 1 終わり, 2 失敗), 内容の断片 |
 
 Macは1秒ごとにPingを送る。Macは4秒、Windowsは5秒受信がなければ切断とみなす。
 
@@ -46,11 +46,14 @@ Macが`{"t":"clipboard","enabled":true}`を送ると共有が始まる。それ�
 
 ## ファイル
 
-クリップボード共有が有効な間、Macでファイルがコピーされると、MacはFileOfferで番号だけを送る。
-Windowsで貼り付けられると、WindowsがFileListで一覧を、FileReadで中身を少しずつ要求する。
-一覧は`{"files":[{"path","dir","size","modified"}]}`で、`path`は`/`区切りの相対パス、`modified`はUNIX時間の秒。
-Macが応じるのは最新の提供番号と、30秒以内に要求のあった番号だけ。切断や共有の無効化ですべて取り消す。
-Windowsは、貼り付け先の外を指すパスを拒否し、Windowsで使えない文字と名前を置き換える。
+クリップボード共有が有効な間、片方でファイルがコピーされると、FileOfferで番号だけを送る。
+受け取った側がFileListで一覧を、FileReadで中身を少しずつ要求する。提供番号と要求番号は、向きごとに別々に数える。
+一覧は`{"files":[{"path","dir","size","modified"}]}`で、`path`は`/`区切りの相対パス、`modified`はUNIX時間の秒。フォルダは中身より先に並べる。
+要求に応じるのは最新の提供番号と、30秒以内に要求のあった番号だけ。切断や共有の無効化ですべて取り消す。
+受け取った側は、貼り付け先の外を指すパスを拒否する。
+
+- Mac→Windows: 一覧も中身も、貼り付けられたときに要求する。Windowsで使えない文字と名前は置き換える
+- Windows→Mac: 一覧はすぐに要求し、同じ名前と大きさの仮のファイルを一時フォルダに置く。中身は、Finderが読もうとしたとき(NSFilePresenter)に要求する。取り寄せられなければ仮のファイルを消し、コピーをエラーにする
 
 ## 自動検出
 

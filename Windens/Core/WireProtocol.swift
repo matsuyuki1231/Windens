@@ -77,6 +77,10 @@ nonisolated enum Wire {
         withUnsafeBytes(of: value.bigEndian) { Data($0) }
     }
 
+    static func int64(_ value: Int64) -> Data {
+        withUnsafeBytes(of: value.bigEndian) { Data($0) }
+    }
+
     static func frame(_ type: FrameType, _ payload: Data = Data()) -> Data {
         int32(payload.count) + [type.rawValue] + payload
     }

@@ -10,6 +10,9 @@ nonisolated final class ClipboardMonitor: @unchecked Sendable {
     private var last: ClipboardContent?
     private var onChange: (@Sendable (ClipboardContent) -> Void)?
     private var onFiles: (@Sendable ([URL]) -> Void)?
+    /// クリップボードに載せている、Windows のファイル。
+    private var stage: RemoteFileStage?
+    private var receiving = 0
 
     init(pasteboard: NSPasteboard = .general) { self.pasteboard = pasteboard }
 
@@ -35,7 +38,14 @@ nonisolated final class ClipboardMonitor: @unchecked Sendable {
             onChange = nil
             onFiles = nil
             last = nil
+            withdrawFiles()
         }
+    }
+
+    /// 終了するときに呼ぶ。中身を取り寄せられない仮のファイルを残さない。
+    func stopAndWait() {
+        stop()
+        queue.sync {}
     }
 
     /// コピー直後に Windows へ移ったとき、次の確認を待たずに送る。
@@ -46,6 +56,7 @@ nonisolated final class ClipboardMonitor: @unchecked Sendable {
     func set(_ content: ClipboardContent) {
         queue.async { [self] in
             guard timer != nil else { return }
+            replaceStage(nil)
             switch content.kind {
             case .text:
                 guard let text = String(data: content.data, encoding: .utf8) else { return }
@@ -61,9 +72,45 @@ nonisolated final class ClipboardMonitor: @unchecked Sendable {
         }
     }
 
+    /// Windows でコピーされたファイルを載せる。用意している間に別のものがコピーされたら、そちらを優先する。
+    func setFiles(_ prepare: @escaping @Sendable () async -> RemoteFileStage?) {
+        queue.async { [self] in
+            guard timer != nil else { return }
+            receiving += 1
+            let current = receiving, count = pasteboard.changeCount
+            Task { [self] in
+                guard let stage = await prepare() else { return }
+                self.queue.async { [self] in
+                    guard timer != nil, receiving == current, pasteboard.changeCount == count else { return stage.retire() }
+                    replaceStage(stage)
+                    // ほかの Apple 製品と共有するために、すぐ中身が読み取られるのを避ける
+                    pasteboard.prepareForNewContents(with: .currentHostOnly)
+                    pasteboard.writeObjects(stage.roots as [NSURL])
+                    changeCount = pasteboard.changeCount
+                    last = nil
+                }
+            }
+        }
+    }
+
+    private func replaceStage(_ new: RemoteFileStage?) {
+        stage?.retire()
+        stage = new
+    }
+
+    /// もう取り寄せられないので取り下げる。
+    private func withdrawFiles() {
+        receiving += 1
+        guard let stage else { return }
+        if pasteboard.changeCount == changeCount { pasteboard.clearContents() }
+        stage.close()
+        self.stage = nil
+    }
+
     private func check() {
         guard let onChange, pasteboard.changeCount != changeCount else { return }
         changeCount = pasteboard.changeCount
+        replaceStage(nil)
         if let urls = readFiles() {
             last = nil // この後、前と同じ内容がコピーされても送る
             onFiles?(urls)
@@ -85,7 +132,7 @@ nonisolated final class ClipboardMonitor: @unchecked Sendable {
         guard readableTypes.contains(NSPasteboard.PasteboardType.fileURL.rawValue),
               let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [NSURL]
         else { return nil }
-        let paths = urls.compactMap { $0.filePathURL }
+        let paths = urls.compactMap { $0.filePathURL }.filter { !RemoteFileStage.contains($0) }
         return paths.isEmpty ? nil : paths
     }
 

@@ -240,4 +240,51 @@ public class CoreTests
         await Assert.ThrowsAsync<IOException>(() => waiting);
         await Assert.ThrowsAsync<IOException>(() => transfer.ListAsync(1));
     }
+
+    [Fact]
+    public async Task FileOffersServeOnlyWhatWasCopied()
+    {
+        var root = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            var folder = Path.Combine(root, "f");
+            var file = Path.Combine(folder, "sub", "a.txt");
+            var secret = Path.Combine(root, "secret");
+            Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+            File.WriteAllText(secret, "secret");
+            File.WriteAllText(file, "hello");
+            File.CreateSymbolicLink(Path.Combine(folder, "link"), secret);
+            using var offers = new FileOffers();
+
+            async Task<byte[]?> Ask(FrameType type, params uint[] values)
+            {
+                var payload = values.SelectMany(v => BitConverter.GetBytes(System.Net.IPAddress.HostToNetworkOrder((int)v))).ToArray();
+                using var data = new MemoryStream();
+                var status = 0;
+                await offers.HandleAsync(new Frame(type, payload), f => { status = f[9]; data.Write(f, 10, f.Length - 10); return Task.CompletedTask; });
+                return status == 1 ? data.ToArray() : null;
+            }
+
+            var first = offers.Add([folder]);
+            Assert.Null(await Ask(FrameType.FileRead, 1, first, 2, 0, 0, 5)); // 一覧を取る前
+            var list = System.Text.Encoding.UTF8.GetString((await Ask(FrameType.FileList, 1, first))!);
+            Assert.Contains("f/sub/a.txt", list);
+            Assert.DoesNotContain("link", list);
+            Assert.Equal("ello"u8.ToArray(), await Ask(FrameType.FileRead, 1, first, 2, 0, 1, 100));
+            Assert.Null(await Ask(FrameType.FileRead, 1, first, 1, 0, 0, 5)); // フォルダ
+            Assert.Null(await Ask(FrameType.FileRead, 1, first, 9, 0, 0, 5));
+            File.Delete(file);
+            File.CreateSymbolicLink(file, secret);
+            Assert.Null(await Ask(FrameType.FileRead, 1, first, 2, 0, 0, 5)); // リンクへの差し替え
+
+            var second = offers.Add([secret]);
+            Assert.NotNull(await Ask(FrameType.FileList, 1, first)); // 貼り付けの途中
+            var third = offers.Add([folder]);
+            Assert.Null(await Ask(FrameType.FileList, 1, second)); // 使われないまま置き換えられた
+            offers.Clear();
+            Assert.Null(await Ask(FrameType.FileList, 1, third));
+            await Assert.ThrowsAsync<InvalidDataException>(() => Ask(FrameType.FileRead, 1, third, 0, 0, 0, uint.MaxValue));
+        }
+        finally { Directory.Delete(root, true); }
+    }
 }

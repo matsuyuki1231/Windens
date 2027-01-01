@@ -28,6 +28,9 @@ public sealed record ClipboardContent(ClipboardKind Kind, byte[] Data)
 public interface IClipboardBridge
 {
     event Action<ClipboardContent>? Changed;
+
+    /// <summary>Windows でファイルがコピーされた。SetFiles による変更では発生させない。</summary>
+    event Action<IReadOnlyList<string>>? FilesCopied;
     void Set(ClipboardContent content);
 
     /// <summary>Mac でファイルがコピーされた。貼り付けられたときに取り寄せる。</summary>

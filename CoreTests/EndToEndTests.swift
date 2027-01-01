@@ -146,6 +146,47 @@ private actor Lines {
         }
     }
 
+    @Test(.timeLimit(.minutes(1))) func receivesFilesCopiedOnWindows() async throws {
+        let base = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: base) }
+        try FileManager.default.createDirectory(at: base.appending(path: "資料/空"), withIntermediateDirectories: true)
+        let big = Data((0..<20_000_000).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ $0 >> 9) })
+        try big.write(to: base.appending(path: "資料/big.bin"))
+        try Data("x".utf8).write(to: base.appending(path: "資料/late.txt"))
+
+        try await withHost { port, code, lines in
+            var (c, events) = connect(port, .code(code))
+            _ = await events.next()
+            c.setClipboardSharing(true)
+            c.send(.text("copy:" + base.appending(path: "資料").path))
+            var offer: UInt32?
+            while offer == nil, let event = await events.next() { if case .fileOffer(let id) = event { offer = id } }
+            let id = try #require(offer)
+            let stage = try await RemoteFileStage.make(listing: try await c.listFiles(offer: id)) {
+                try await c.readFile(offer: id, index: $0, offset: $1, length: $2)
+            }
+            defer { stage.close() }
+            let root = stage.roots[0]
+            #expect(root.lastPathComponent == "資料" && FileManager.default.fileExists(atPath: root.appending(path: "空").path))
+            func read(_ name: String) async -> Data? {
+                await withCheckedContinuation { done in
+                    DispatchQueue.global().async {
+                        var data: Data?, error: NSError?
+                        NSFileCoordinator().coordinate(readingItemAt: root.appending(path: name), options: [], error: &error) { data = try? Data(contentsOf: $0) }
+                        done.resume(returning: data)
+                    }
+                }
+            }
+            async let received = read("big.bin")
+            c.send(.enter(x: 3, y: 4)) // 転送中でも入力が届く
+            _ = try await lines.wait { $0 == "move 3 4" }
+            #expect(await received == big)
+            await #expect(throws: PeerConnection.FileUnavailable.self) { _ = try await c.listFiles(offer: id + 1) }
+            c.cancel()
+            #expect(await read("late.txt") == nil) // 切断後は、空の中身ではなくエラーになる
+        }
+    }
+
     @Test(.timeLimit(.minutes(1))) func rejectsWrongCodeAndUnknownKey() async throws {
         try await withHost { port, _, lines in
             var (c, events) = connect(port, .code("AAAA-AAAA"))

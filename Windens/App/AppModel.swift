@@ -50,6 +50,7 @@ struct Preferences: Codable, Equatable {
     private(set) var layout: DisplayLayout?
     private(set) var isPairing = false
     private(set) var pairingError: String?
+    private(set) var fileError: String?
 
     var preferences: Preferences {
         didSet {
@@ -96,6 +97,7 @@ struct Preferences: Codable, Equatable {
         peer = PeerStore.load()
         applyOptions()
         observeSystem()
+        RemoteFileStage.removeLeftovers()
         if !hasPermission { requestPermission() }
         loop = Task { [weak self] in
             var tick = 0
@@ -113,6 +115,7 @@ struct Preferences: Codable, Equatable {
         loop?.cancel()
         capture.stop()
         connection?.cancel()
+        clipboard.stopAndWait()
     }
 
     func requestPermission() {
@@ -190,6 +193,9 @@ struct Preferences: Codable, Equatable {
         case .fileRequest(let request):
             guard let connection else { return }
             files.handle(request) { connection.reply(to: request, $0) }
+        case .fileOffer(let offer):
+            guard preferences.sharesClipboard, let connection else { return }
+            receiveFiles(offer, from: connection)
         case .monitors(let list):
             monitors = list
             refreshLayout()
@@ -271,6 +277,25 @@ struct Preferences: Codable, Equatable {
         } else {
             clipboard.stop()
             files.clear()
+        }
+    }
+
+    private func receiveFiles(_ offer: UInt32, from connection: PeerConnection) {
+        fileError = nil
+        let current = generation
+        clipboard.setFiles { [weak self] in
+            do {
+                let listing = try await connection.listFiles(offer: offer)
+                return try await RemoteFileStage.make(listing: listing) {
+                    try await connection.readFile(offer: offer, index: $0, offset: $1, length: $2)
+                }
+            } catch {
+                await MainActor.run { [weak self] in
+                    guard let self, self.generation == current else { return }
+                    self.fileError = "Windowsでコピーしたファイルを受け取れませんでした。数が多いとき（\(RemoteFileStage.maxFiles)個まで）は、zipにまとめてからコピーしてください。"
+                }
+                return nil
+            }
         }
     }
 

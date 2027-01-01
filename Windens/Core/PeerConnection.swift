@@ -27,8 +27,22 @@ nonisolated final class PeerConnection: @unchecked Sendable {
         case monitors([WinMonitor])
         case clipboard(ClipboardContent)
         case fileRequest(FileRequest)
+        /// Windows でファイルがコピーされた。
+        case fileOffer(UInt32)
         case closed(Failure)
     }
+
+    struct FileUnavailable: Error {}
+
+    private struct PendingFile {
+        var limit: Int
+        var data = Data()
+        var lastProgress = DispatchTime.now()
+        var done: CheckedContinuation<Data, Error>
+    }
+
+    /// OneDrive からの取り寄せなどを待つ。
+    private static let fileTimeout = 60.0
 
     private let queue = DispatchQueue(label: "windens.peer", qos: .userInteractive)
     private let credential: Credential
@@ -52,6 +66,8 @@ nonisolated final class PeerConnection: @unchecked Sendable {
     private var fileReplies: [(id: UInt32, data: Data, offset: Int)] = []
     private var sentFileLast = false
     private var isSendingChunk = false
+    private var pendingFiles: [UInt32: PendingFile] = [:]
+    private var nextFileRequest: UInt32 = 1
 
     init(host: String, port: UInt16, credential: Credential, clientID: String, clientName: String,
          onEvent: @escaping @Sendable (Event) -> Void) {
@@ -142,6 +158,49 @@ nonisolated final class PeerConnection: @unchecked Sendable {
         }
     }
 
+    /// Windows でコピーされたファイルの一覧を取り寄せる。
+    func listFiles(offer: UInt32) async throws -> Data {
+        try await requestFile(.fileList, offer, Data(), limit: ClipboardContent.maxSize)
+    }
+
+    func readFile(offer: UInt32, index: Int, offset: Int64, length: Int) async throws -> Data {
+        try await requestFile(.fileRead, offer, Wire.int32(index) + Wire.int64(offset) + Wire.int32(length), limit: length)
+    }
+
+    private func requestFile(_ type: FrameType, _ offer: UInt32, _ body: Data, limit: Int) async throws -> Data {
+        try await withCheckedThrowingContinuation { done in
+            queue.async { [self] in
+                guard isReady else { return done.resume(throwing: FileUnavailable()) }
+                let id = nextFileRequest
+                nextFileRequest &+= 1
+                pendingFiles[id] = PendingFile(limit: limit, done: done)
+                sendFrame(Wire.frame(type, Wire.int32(id) + Wire.int32(offer) + body))
+            }
+        }
+    }
+
+    private func receiveFile(_ payload: Data) throws {
+        let bytes = [UInt8](payload)
+        guard bytes.count >= 5 else { throw FileRequest.Malformed() }
+        let id = bytes[..<4].reduce(0) { $0 << 8 | UInt32($1) }
+        guard let pending = pendingFiles[id] else { return } // 待つのをやめた後に届いたもの
+        guard bytes[4] <= 1 else {
+            pendingFiles[id] = nil
+            return pending.done.resume(throwing: FileUnavailable())
+        }
+        guard pending.data.count + bytes.count - 5 <= pending.limit else { throw FileRequest.Malformed() }
+        pendingFiles[id]?.data.append(contentsOf: bytes[5...])
+        pendingFiles[id]?.lastProgress = .now()
+        if bytes[4] == 1, let finished = pendingFiles.removeValue(forKey: id) { finished.done.resume(returning: finished.data) }
+    }
+
+    private func failFiles(where isFailed: (PendingFile) -> Bool) {
+        for (id, pending) in pendingFiles where isFailed(pending) {
+            pendingFiles[id] = nil
+            pending.done.resume(throwing: FileUnavailable())
+        }
+    }
+
     private func nextChunk() -> Data? {
         // 両方あるときは交互に送る
         if !sentFileLast, let frame = nextFileChunk() { sentFileLast = true; return frame }
@@ -187,6 +246,8 @@ nonisolated final class PeerConnection: @unchecked Sendable {
         let silence = Double(DispatchTime.now().uptimeNanoseconds - lastReceived.uptimeNanoseconds) / 1e9
         if silence > (isReady ? 4 : 10) { return close(.timedOut) }
         if isReady { sendFrame(Wire.frame(.ping)) }
+        let now = DispatchTime.now().uptimeNanoseconds
+        failFiles { Double(now - $0.lastProgress.uptimeNanoseconds) / 1e9 > Self.fileTimeout }
     }
 
     private func sendFrame(_ data: Data) {
@@ -220,6 +281,10 @@ nonisolated final class PeerConnection: @unchecked Sendable {
             return
         case .fileList where isReady: return onEvent(.fileRequest(try FileRequest(list: frame.payload)))
         case .fileRead where isReady: return onEvent(.fileRequest(try FileRequest(read: frame.payload)))
+        case .fileOffer where isReady:
+            guard frame.payload.count == 4 else { throw FileRequest.Malformed() }
+            return onEvent(.fileOffer(frame.payload.reduce(0) { $0 << 8 | UInt32($1) }))
+        case .fileData where isReady: return try receiveFile(frame.payload)
         case .json: break
         default: return
         }
@@ -277,6 +342,7 @@ nonisolated final class PeerConnection: @unchecked Sendable {
         isReady = false
         timer?.cancel()
         timer = nil
+        failFiles { _ in true }
         connection.stateUpdateHandler = nil
         connection.cancel()
     }
