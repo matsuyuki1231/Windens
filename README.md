@@ -4,7 +4,7 @@ MacのカーソルをそのままWindowsの画面へ移動させ、Macのマウ�
 
 ## AIの使用について
 
-このアプリはWindows版、Mac版の双方で全てのコードをClaude Codeが実装しました。
+このアプリはWindows版、Mac版の双方で全てのコードをClaude Codeが実装しました。また、これ以降のREADMEもClaude Codeが記載しました。
 
 ## 使い方
 
