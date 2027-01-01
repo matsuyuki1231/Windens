@@ -1,5 +1,7 @@
 # Windens
 
+<img width="631" height="565" alt="image" src="https://github.com/user-attachments/assets/dcf015a2-4e48-45c7-bfff-2a0a6a736920" />
+
 MacのカーソルをそのままWindowsの画面へ移動させ、Macのマウスとキーボードで両方を操作するアプリです。あくまで私が個人で使用することを目的として作成したため、もし使用される場合は自己責任でお願いします 🙇‍♂️
 
 ## AIの使用について
