@@ -9,6 +9,7 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <ApplicationIcon>Windens.ico</ApplicationIcon>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <NoWarn>$(NoWarn);WFO0003</NoWarn>
@@ -16,6 +17,7 @@
   <ItemGroup>
     <ProjectReference Include="../Windens.Core/Windens.Core.csproj" />
     <ProjectReference Include="../Windens.Input/Windens.Input.csproj" />
+    <Resource Include="Windens.ico" />
     <!-- publish.sh が先にビルドしたサービスを同梱する -->
     <EmbeddedResource Include="$(ServiceExe)" LogicalName="Windens.Service.exe" Condition="'$(ServiceExe)' != ''" />
     <!-- WinForms はトレイアイコンにだけ使う。WPF と型名が衝突するので暗黙の using は外す -->

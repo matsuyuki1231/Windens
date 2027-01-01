@@ -66,7 +66,7 @@ public partial class App : System.Windows.Application
         menu.Items.Add("終了", null, (_, _) => Shutdown());
         _tray = new Forms.NotifyIcon
         {
-            Icon = System.Drawing.SystemIcons.Application, Text = "Windens", Visible = true, ContextMenuStrip = menu,
+            Icon = TrayIcon(), Text = "Windens", Visible = true, ContextMenuStrip = menu,
         };
         _tray.DoubleClick += (_, _) => ShowWindow();
 
@@ -102,6 +102,12 @@ public partial class App : System.Windows.Application
     private async void OnDisplayChanged(object? sender, EventArgs e)
     {
         if (_server is not null) await _server.SendMonitorsAsync();
+    }
+
+    private static System.Drawing.Icon TrayIcon()
+    {
+        using var stream = GetResourceStream(new Uri("pack://application:,,,/Windens.ico")).Stream;
+        return new System.Drawing.Icon(stream, Forms.SystemInformation.SmallIconSize);
     }
 
     private void ShowWindow()
