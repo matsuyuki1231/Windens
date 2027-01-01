@@ -162,4 +162,23 @@ public class CoreTests
         p.ReportFailure();
         Assert.NotEqual(code, p.CurrentCode);
     }
+
+    [Fact]
+    public void InstallScriptRunsOnlySystemProgramsByFullPath()
+    {
+        var script = new InstallScript(@"C:\Windows\system32", @"C:\Program Files\Windens", "WindensInput");
+        var install = script.Install((@"C:\Temp\a & b\s.exe", "Windens.Service.exe"), (@"C:\Temp\a & b\w.exe", "Windens.exe"));
+        Assert.StartsWith("/d /e:on /v:off /s /c \"", install);
+        Assert.Contains(@"binPath= ""\""C:\Program Files\Windens\Windens.Service.exe\"""" start= auto", install);
+        foreach (var arguments in new[] { install, script.Uninstall() })
+        {
+            // 実行するのは System32 のプログラムか cmd の組み込みコマンドだけで、コピー元は実行しない
+            var programs = System.Text.RegularExpressions.Regex.Matches(arguments, @"(?:[&|] |/c "")\(*""([^""]+)""").Select(m => m.Groups[1].Value).ToList();
+            Assert.NotEmpty(programs);
+            Assert.All(programs, p => Assert.StartsWith(@"C:\Windows\system32\", p));
+            Assert.Equal(0, arguments.Count(c => c == '"') % 2);
+            Assert.True(arguments.Length < 8000); // cmd の上限は 8191 文字
+        }
+        Assert.Throws<ArgumentException>(() => script.Install((@"C:\%TEMP%\s.exe", "s.exe")));
+    }
 }
