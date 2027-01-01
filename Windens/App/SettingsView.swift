@@ -10,6 +10,7 @@ struct SettingsView: View {
             if let layout = model.layout { arrangementSection(layout) }
             pointerSection
             keyboardSection
+            clipboardSection
         }
         .formStyle(.grouped)
         .frame(minWidth: 520, minHeight: 480)
@@ -91,13 +92,30 @@ struct SettingsView: View {
     }
 
     private var keyboardSection: some View {
-        Section("Windowsでのキー割り当て") {
+        Section {
             modifierPicker("⌘ Command", $model.preferences.keyMap.command)
             modifierPicker("⌥ Option", $model.preferences.keyMap.option)
             modifierPicker("⌃ Control", $model.preferences.keyMap.control)
             Picker("英数 / かな", selection: $model.preferences.keyMap.kana) {
                 ForEach(KanaKeyBehavior.allCases) { Text($0.title) }
             }
+        } header: {
+            Text("Windowsでのキー割り当て")
+        } footer: {
+            Text("Windowsの操作中に⌘⇧4または⌃⌘⇧4を押すと、Windowsのスクリーンショット(Win+Shift+S)になります。")
+        }
+    }
+
+    private var clipboardSection: some View {
+        Section {
+            Toggle("クリップボードを共有する", isOn: $model.preferences.sharesClipboard)
+            if model.preferences.sharesClipboard, model.clipboardDenied {
+                Label("Macのコピー内容を読み取れません。「システム設定 > プライバシーとセキュリティ」で、Windensにほかのアプリからのペーストを許可してください。", systemImage: "hand.raised")
+            }
+        } header: {
+            Text("クリップボード")
+        } footer: {
+            Text("接続中にコピーしたテキストと画像を、もう一方でも貼り付けられます。ファイルには対応していません。")
         }
     }
 

@@ -228,6 +228,14 @@ nonisolated final class InputCapture: @unchecked Sendable {
             returnToMac()
             return true
         }
+        // ⌘⇧4 と ⌃⌘⇧4 は、Windows のスクリーンショットに置き換える
+        if code == 0x15, event.flags.isSuperset(of: [.maskCommand, .maskShift]), !event.flags.contains(.maskAlternate) {
+            if event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
+                ScreenshotShortcut.inputs(held: Set(pressedKeys.values)).forEach { send?($0) }
+                pressedKeys.removeAll()
+            }
+            return true
+        }
         guard let key = pressedKeys[code] ?? options.keyMap.winKey(for: code) else { return true }
         pressedKeys[code] = key
         send?(.key(key, down: true))

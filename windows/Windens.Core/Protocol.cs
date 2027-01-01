@@ -17,6 +17,8 @@ public enum FrameType : byte
     MouseButton = 0x13,
     Wheel = 0x14,
     Key = 0x15,
+    ClipboardStart = 0x20,
+    ClipboardData = 0x21,
 }
 
 public readonly record struct Frame(FrameType Type, byte[] Payload);
@@ -35,6 +37,7 @@ public sealed record ControlMessage
     public byte[]? Proof { get; init; }
     public byte[]? Key { get; init; }
     public string? Error { get; init; }
+    public bool? Enabled { get; init; }
     public IReadOnlyList<MonitorInfo>? Monitors { get; init; }
 }
 
@@ -71,6 +74,18 @@ public static class Wire
         if (length > MaxPayload) throw new InvalidDataException("frame too large");
         var payload = new byte[length];
         await stream.ReadExactlyAsync(payload, ct).ConfigureAwait(false);
+        return new Frame((FrameType)header[4], payload);
+    }
+
+    /// <summary>呼び出したスレッドのまま読み取る。画面の切り替えがスレッド単位なので、サービスで使う。</summary>
+    public static Frame ReadFrame(Stream stream)
+    {
+        Span<byte> header = stackalloc byte[5];
+        stream.ReadExactly(header);
+        var length = BinaryPrimitives.ReadUInt32BigEndian(header);
+        if (length > MaxPayload) throw new InvalidDataException("frame too large");
+        var payload = new byte[length];
+        stream.ReadExactly(payload);
         return new Frame((FrameType)header[4], payload);
     }
 

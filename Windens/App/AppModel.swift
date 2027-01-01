@@ -17,6 +17,13 @@ struct Preferences: Codable, Equatable {
     var scrollSpeed = 1.0
     var invertScroll = false
     var placement: Placement?
+    /// 以前の版で保存した設定も読めるよう、省略可能にしている。
+    var clipboardSharing: Bool?
+
+    var sharesClipboard: Bool {
+        get { clipboardSharing ?? true }
+        set { clipboardSharing = newValue }
+    }
 }
 
 @Observable final class AppModel {
@@ -37,6 +44,7 @@ struct Preferences: Codable, Equatable {
     private(set) var hasPermission = AXIsProcessTrusted()
     private(set) var isRemote = false
     private(set) var secureInput = false
+    private(set) var clipboardDenied = false
     private(set) var peer: SavedPeer?
     private(set) var discovered: [DiscoveredPC] = []
     private(set) var layout: DisplayLayout?
@@ -48,9 +56,11 @@ struct Preferences: Codable, Equatable {
             guard preferences != oldValue else { return }
             if let data = try? JSONEncoder().encode(preferences) { UserDefaults.standard.set(data, forKey: "preferences") }
             applyOptions()
+            if preferences.sharesClipboard != oldValue.sharesClipboard { applyClipboardSharing() }
         }
     }
 
+    private let clipboard = ClipboardMonitor()
     private var isConnected = false
     private var wasRejected = false
     private var connection: PeerConnection?
@@ -64,7 +74,10 @@ struct Preferences: Codable, Equatable {
         let saved = UserDefaults.standard.data(forKey: "preferences")
         preferences = saved.flatMap { try? JSONDecoder().decode(Preferences.self, from: $0) } ?? Preferences()
         capture = InputCapture { [weak self] remote in
-            DispatchQueue.main.async { self?.isRemote = remote }
+            DispatchQueue.main.async {
+                self?.isRemote = remote
+                if remote { self?.clipboard.checkNow() }
+            }
         }
     }
 
@@ -151,6 +164,7 @@ struct Preferences: Codable, Equatable {
         isConnected = false
         monitors = []
         capture.setSink(nil)
+        clipboard.stop()
         refreshLayout()
     }
 
@@ -168,6 +182,9 @@ struct Preferences: Codable, Equatable {
             wasRejected = false
             isConnected = true
             if let connection { capture.setSink { connection.send($0) } }
+            if preferences.sharesClipboard { applyClipboardSharing() }
+        case .clipboard(let content):
+            if preferences.sharesClipboard { clipboard.set(content) }
         case .monitors(let list):
             monitors = list
             refreshLayout()
@@ -239,6 +256,18 @@ struct Preferences: Codable, Equatable {
         capture.update(layout: layout)
     }
 
+    // MARK: - クリップボード
+
+    private func applyClipboardSharing() {
+        guard isConnected, let connection else { return }
+        connection.setClipboardSharing(preferences.sharesClipboard)
+        if preferences.sharesClipboard {
+            clipboard.start { connection.send($0) }
+        } else {
+            clipboard.stop()
+        }
+    }
+
     // MARK: - システムの状態
 
     private func applyOptions() {
@@ -254,6 +283,8 @@ struct Preferences: Codable, Equatable {
         if trusted { _ = capture.start() } else if capture.isRunning { capture.stop() }
         let secure = IsSecureEventInputEnabled()
         if secure != secureInput { secureInput = secure }
+        let denied = NSPasteboard.general.accessBehavior == .alwaysDeny
+        if denied != clipboardDenied { clipboardDenied = denied }
     }
 
     private func observeSystem() {

@@ -10,7 +10,7 @@ MonitorInfo[] monitors =
     new("1", "DISPLAY1", 0, 0, 1920, 1080, 1, true),
     new("2", "DISPLAY2", 1920, 0, 2560, 1440, 1.25, false),
 ];
-using var server = new WindensServer(new ServerIdentity("dev-host", "DevHost", cert), pairing, new ConsoleSink(), () => monitors, port);
+using var server = new WindensServer(new ServerIdentity("dev-host", "DevHost", cert), pairing, new ConsoleSink(), () => monitors, port, new EchoClipboard());
 server.Log += m => Say($"log {m}");
 server.Start();
 Say($"port {server.Port}");
@@ -23,6 +23,17 @@ sealed class MemoryStore : IPairingStore
 {
     public IReadOnlyList<PairedClient> Load() => [];
     public void Save(IReadOnlyList<PairedClient> clients) { }
+}
+
+/// 受け取った内容を、Windows 側でコピーされたものとしてそのまま送り返す。
+sealed class EchoClipboard : IClipboardBridge
+{
+    public event Action<ClipboardContent>? Changed;
+    public void Set(ClipboardContent content)
+    {
+        Console.WriteLine($"clipboard {content.Kind} {content.Data.Length}");
+        Changed?.Invoke(content);
+    }
 }
 
 sealed class ConsoleSink : IInputSink

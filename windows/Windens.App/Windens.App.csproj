@@ -15,6 +15,9 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../Windens.Core/Windens.Core.csproj" />
+    <ProjectReference Include="../Windens.Input/Windens.Input.csproj" />
+    <!-- publish.sh が先にビルドしたサービスを同梱する -->
+    <EmbeddedResource Include="$(ServiceExe)" LogicalName="Windens.Service.exe" Condition="'$(ServiceExe)' != ''" />
     <!-- WinForms はトレイアイコンにだけ使う。WPF と型名が衝突するので暗黙の using は外す -->
     <Using Remove="System.Windows.Forms" />
     <Using Remove="System.Drawing" />

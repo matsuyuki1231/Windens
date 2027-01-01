@@ -1,8 +1,8 @@
 using System.Runtime.InteropServices;
 
-namespace Windens.App;
+namespace Windens.Input;
 
-internal static class Native
+public static class Native
 {
     public const uint InputMouse = 0, InputKeyboard = 1;
 
@@ -18,7 +18,7 @@ internal static class Native
     public const uint MkfMouseKeysOn = 0x1, MkfAvailable = 0x2;
 
     [StructLayout(LayoutKind.Sequential)]
-    public struct Input { public uint Type; public InputUnion Data; }
+    public struct InputEvent { public uint Type; public InputUnion Data; }
 
     [StructLayout(LayoutKind.Explicit)]
     public struct InputUnion
@@ -51,7 +51,7 @@ internal static class Native
     public delegate bool MonitorEnumProc(nint monitor, nint hdc, nint rect, nint data);
 
     [DllImport("user32.dll", SetLastError = true)]
-    public static extern uint SendInput(uint count, Input[] inputs, int size);
+    public static extern uint SendInput(uint count, InputEvent[] inputs, int size);
 
     [DllImport("user32.dll")]
     public static extern int GetSystemMetrics(int index);
@@ -63,6 +63,17 @@ internal static class Native
     [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "GetMonitorInfoW")]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool GetMonitorInfo(nint monitor, ref MonitorInfoEx info);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool AddClipboardFormatListener(nint window);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool RemoveClipboardFormatListener(nint window);
+
+    [DllImport("user32.dll")]
+    public static extern uint GetClipboardSequenceNumber();
 
     [DllImport("shcore.dll")]
     public static extern int GetDpiForMonitor(nint monitor, int type, out uint dpiX, out uint dpiY);

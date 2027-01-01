@@ -1,10 +1,10 @@
 using System.Runtime.InteropServices;
 using Windens.Core;
 
-namespace Windens.App;
+namespace Windens.Input;
 
 /// <summary>SendInput で入力を再生する。</summary>
-internal sealed class WindowsInputSink : IInputSink
+public sealed class WindowsInputSink : IInputSink
 {
     private Native.MouseKeys? _savedMouseKeys;
 
@@ -57,7 +57,7 @@ internal sealed class WindowsInputSink : IInputSink
         var flags = down ? 0 : Native.KeyUp;
         if (key.Extended) flags |= Native.KeyExtended;
         if (!key.IsVirtualKey) flags |= Native.KeyScanCode;
-        Send(new Native.Input
+        Send(new Native.InputEvent
         {
             Type = Native.InputKeyboard,
             Data = new Native.InputUnion
@@ -72,16 +72,16 @@ internal sealed class WindowsInputSink : IInputSink
         });
     }
 
-    private static void Mouse(uint flags, int data = 0, int x = 0, int y = 0) => Send(new Native.Input
+    private static void Mouse(uint flags, int data = 0, int x = 0, int y = 0) => Send(new Native.InputEvent
     {
         Type = Native.InputMouse,
         Data = new Native.InputUnion { Mouse = new Native.MouseInput { X = x, Y = y, Data = data, Flags = flags } },
     });
 
-    private static void Send(Native.Input input) => Native.SendInput(1, [input], Marshal.SizeOf<Native.Input>());
+    private static void Send(Native.InputEvent input) => Native.SendInput(1, [input], Marshal.SizeOf<Native.InputEvent>());
 }
 
-internal static class WindowsMonitors
+public static class WindowsMonitors
 {
     public static IReadOnlyList<MonitorInfo> Current()
     {

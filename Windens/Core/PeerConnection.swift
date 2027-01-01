@@ -25,6 +25,7 @@ nonisolated final class PeerConnection: @unchecked Sendable {
         /// 認証が済んだ。ペアリング時だけ、次回から使う鍵が付く。
         case ready(serverID: String, name: String, newKey: Data?)
         case monitors([WinMonitor])
+        case clipboard(ClipboardContent)
         case closed(Failure)
     }
 
@@ -45,6 +46,9 @@ nonisolated final class PeerConnection: @unchecked Sendable {
     private var isClosed = false
     private var lastReceived = DispatchTime.now()
     private var timer: DispatchSourceTimer?
+    private var incoming = ClipboardReceiver()
+    private var outgoing: (content: ClipboardContent, offset: Int)?
+    private var isSendingChunk = false
 
     init(host: String, port: UInt16, credential: Credential, clientID: String, clientName: String,
          onEvent: @escaping @Sendable (Event) -> Void) {
@@ -97,6 +101,38 @@ nonisolated final class PeerConnection: @unchecked Sendable {
         }
     }
 
+    /// クリップボード共有の有無を Windows に伝える。伝えるまで Windows からは送られてこない。
+    func setClipboardSharing(_ enabled: Bool) {
+        queue.async { [self] in
+            guard isReady, let frame = try? Wire.frame(ControlMessage(t: "clipboard", enabled: enabled)) else { return }
+            if !enabled { outgoing = nil }
+            sendFrame(frame)
+        }
+    }
+
+    /// 送信中に次の内容が来たら、古い方は途中でやめる。
+    func send(_ content: ClipboardContent) {
+        queue.async { [self] in
+            guard isReady else { return }
+            outgoing = (content, 0)
+            sendFrame(content.startFrame)
+            sendNextChunk()
+        }
+    }
+
+    /// 1 つ送り終えるたびに次を送る。一度に積むと、その後の入力が待たされる。
+    private func sendNextChunk() {
+        guard !isSendingChunk, !isClosed, let (content, offset) = outgoing else { return }
+        guard let frame = content.chunkFrame(at: offset) else { outgoing = nil; return }
+        outgoing?.offset = offset + ClipboardContent.chunkSize
+        isSendingChunk = true
+        connection.send(content: frame, completion: .contentProcessed { [weak self] error in
+            guard let self else { return }
+            self.isSendingChunk = false
+            if error != nil { self.close(.lost) } else { self.sendNextChunk() }
+        })
+    }
+
     /// 通知なしで切断する。
     func cancel() {
         queue.async { [self] in
@@ -135,7 +171,14 @@ nonisolated final class PeerConnection: @unchecked Sendable {
     }
 
     private func handle(_ frame: (type: FrameType, payload: Data)) throws {
-        guard frame.type == .json else { return }
+        switch frame.type {
+        case .clipboardStart where isReady: return try incoming.start(frame.payload)
+        case .clipboardData where isReady:
+            if let content = try incoming.append(frame.payload) { onEvent(.clipboard(content)) }
+            return
+        case .json: break
+        default: return
+        }
         let message = try JSONDecoder().decode(ControlMessage.self, from: frame.payload)
         switch message.t {
         case "hello" where server == nil:

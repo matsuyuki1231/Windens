@@ -112,3 +112,23 @@ nonisolated struct KeyMap: Codable, Equatable, Sendable {
         return map
     }()
 }
+
+/// Windows の範囲指定スクリーンショット (Win+Shift+S)。
+nonisolated enum ScreenshotShortcut {
+    /// `held` は Windows 側で今押されているキー。送り終えると、すべて離した状態になる。
+    static func inputs(held: Set<WinKey>) -> [RemoteInput] {
+        let windows = [WinModifier.windows.key(right: false), WinModifier.windows.key(right: true)]
+        let shifts = [WinKey.scan(0x2A), .scan(0x36)]
+        let usable = held.filter { windows.contains($0) || shifts.contains($0) }
+        // ⌘ に割り当てた Ctrl などが残っていると、別のショートカットになってしまう
+        var result = held.subtracting(usable).map { RemoteInput.key($0, down: false) }
+        // Windows キーを単独で離すとスタートメニューが開くので、既に押されていればそのまま使う
+        var chord = Array(usable)
+        for group in [windows, shifts] where usable.isDisjoint(with: group) {
+            chord.append(group[0])
+            result.append(.key(group[0], down: true))
+        }
+        result += [.key(.scan(0x1F), down: true), .key(.scan(0x1F), down: false)]
+        return result + chord.map { .key($0, down: false) }
+    }
+}

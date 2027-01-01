@@ -22,7 +22,8 @@ public sealed record ServerIdentity(string Id, string Name, X509Certificate2 Cer
 
 /// <summary>Mac からの接続を受け付け、認証できた 1 台の入力だけを再生する。</summary>
 public sealed class WindensServer(ServerIdentity identity, PairingManager pairing, IInputSink sink,
-    Func<IReadOnlyList<MonitorInfo>> monitors, int port = Wire.DefaultPort) : IDisposable
+    Func<IReadOnlyList<MonitorInfo>> monitors, int port = Wire.DefaultPort,
+    IClipboardBridge? clipboard = null) : IDisposable
 {
     private static readonly TimeSpan HandshakeTimeout = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan IdleTimeout = TimeSpan.FromSeconds(5);
@@ -47,6 +48,7 @@ public sealed class WindensServer(ServerIdentity identity, PairingManager pairin
         _listener.Start();
         Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
         pairing.ClientRemoved += OnClientRemoved;
+        if (clipboard is not null) clipboard.Changed += OnClipboardChanged;
         _ = AcceptLoopAsync(_listener);
         try
         {
@@ -69,6 +71,7 @@ public sealed class WindensServer(ServerIdentity identity, PairingManager pairin
     public void Dispose()
     {
         pairing.ClientRemoved -= OnClientRemoved;
+        if (clipboard is not null) clipboard.Changed -= OnClipboardChanged;
         _stop.Cancel();
         _listener?.Dispose();
         _discovery?.Dispose();
@@ -79,6 +82,13 @@ public sealed class WindensServer(ServerIdentity identity, PairingManager pairin
     private void OnClientRemoved(string id)
     {
         if (_active is { } session && session.ClientId == id) session.Cancel();
+    }
+
+    private async void OnClipboardChanged(ClipboardContent content)
+    {
+        if (_active is not { ClipboardEnabled: true } session || !content.IsSendable) return;
+        try { await session.SendClipboardAsync(content).ConfigureAwait(false); }
+        catch (Exception e) when (IsConnectionError(e)) { }
     }
 
     private async Task AcceptLoopAsync(TcpListener listener)
@@ -203,6 +213,7 @@ public sealed class WindensServer(ServerIdentity identity, PairingManager pairin
         finally { _activation.Release(); }
 
         var dispatcher = new InputDispatcher(sink);
+        var incoming = new ClipboardReceiver();
         try
         {
             // 認証後、有効になるまでの間に登録解除された場合
@@ -214,10 +225,21 @@ public sealed class WindensServer(ServerIdentity identity, PairingManager pairin
                 using var idle = CancellationTokenSource.CreateLinkedTokenSource(session.Token);
                 idle.CancelAfter(IdleTimeout);
                 var frame = await Wire.ReadFrameAsync(session.Stream, idle.Token).ConfigureAwait(false);
-                if (frame.Type == FrameType.Ping)
-                    await session.SendAsync(Wire.Encode(FrameType.Pong, []), session.Token).ConfigureAwait(false);
-                else
-                    dispatcher.Handle(frame);
+                switch (frame.Type)
+                {
+                    case FrameType.Ping:
+                        await session.SendAsync(Wire.Encode(FrameType.Pong, []), session.Token).ConfigureAwait(false);
+                        break;
+                    case FrameType.Json:
+                        if (Wire.ParseControl(frame) is { T: "clipboard", Enabled: { } enabled }) session.ClipboardEnabled = enabled;
+                        break;
+                    case FrameType.ClipboardStart or FrameType.ClipboardData:
+                        if (incoming.Handle(frame) is { } content && session.ClipboardEnabled) clipboard?.Set(content);
+                        break;
+                    default:
+                        dispatcher.Handle(frame);
+                        break;
+                }
             }
         }
         finally
@@ -258,6 +280,8 @@ public sealed class WindensServer(ServerIdentity identity, PairingManager pairin
     {
         private readonly CancellationTokenSource _cts = CancellationTokenSource.CreateLinkedTokenSource(stop);
         private readonly SemaphoreSlim _write = new(1);
+        private int _clipboardVersion;
+        private volatile bool _clipboardEnabled;
 
         public SslStream Stream => stream;
         public string ClientId => clientId;
@@ -265,7 +289,27 @@ public sealed class WindensServer(ServerIdentity identity, PairingManager pairin
         public CancellationToken Token => _cts.Token;
         public TaskCompletionSource Finished { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
+        /// <summary>Mac が共有を有効にするまでは、クリップボードをやり取りしない。</summary>
+        public bool ClipboardEnabled { get => _clipboardEnabled; set => _clipboardEnabled = value; }
+
         public void Cancel() => _cts.Cancel();
+
+        /// <summary>送信中に次の内容が来たら、古い方は途中でやめる。</summary>
+        public async Task SendClipboardAsync(ClipboardContent content)
+        {
+            var version = Interlocked.Increment(ref _clipboardVersion);
+            foreach (var frame in content.Frames())
+            {
+                await _write.WaitAsync(Token).ConfigureAwait(false);
+                try
+                {
+                    // 書き込み権を得てから確かめ、新しい内容の途中に古い断片が混ざらないようにする
+                    if (Volatile.Read(ref _clipboardVersion) != version) return;
+                    await stream.WriteAsync(frame, Token).ConfigureAwait(false);
+                }
+                finally { _write.Release(); }
+            }
+        }
 
         public async Task SendAsync(byte[] data, CancellationToken ct)
         {

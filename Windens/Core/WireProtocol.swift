@@ -8,6 +8,7 @@ import Foundation
 nonisolated enum FrameType: UInt8, Sendable {
     case json = 0x01, ping = 0x02, pong = 0x03
     case enter = 0x10, leave = 0x11, mouseMove = 0x12, mouseButton = 0x13, wheel = 0x14, key = 0x15
+    case clipboardStart = 0x20, clipboardData = 0x21
 }
 
 nonisolated struct WinMonitor: Codable, Equatable, Identifiable, Sendable {
@@ -34,6 +35,7 @@ nonisolated struct ControlMessage: Codable, Sendable {
     var key: Data?
     var error: String?
     var monitors: [WinMonitor]?
+    var enabled: Bool?
 }
 
 /// Windows へ送る入力。

@@ -73,6 +73,39 @@ private actor Lines {
         }
     }
 
+    @Test(.timeLimit(.minutes(1))) func sharesClipboardBothWays() async throws {
+        try await withHost { port, code, lines in
+            var (c, events) = connect(port, .code(code))
+            func nextClipboard() async -> ClipboardContent? {
+                while let event = await events.next() {
+                    switch event {
+                    case .clipboard(let content): return content
+                    case .closed(let failure): Issue.record("closed: \(failure)"); return nil
+                    default: continue
+                    }
+                }
+                return nil
+            }
+            _ = await events.next()
+            c.send(.text("共有オフ")) // 有効にする前は無視される
+            c.setClipboardSharing(true)
+            let text = ClipboardContent.text("こんにちは\r\n🙂")
+            c.send(text)
+            #expect(await nextClipboard() == text)
+            #expect(await lines.all.filter { $0.hasPrefix("clipboard") }.count == 1)
+
+            // 大きな画像の転送中でも、入力が届き、接続も切れない
+            let image = ClipboardContent(kind: .png, data: Data((0..<20_000_000).map { UInt8(truncatingIfNeeded: $0 &* 31) }))
+            c.send(image)
+            c.send(.enter(x: 3, y: 4))
+            #expect(await nextClipboard() == image)
+            let log = await lines.all
+            let move = try #require(log.firstIndex(of: "move 3 4")), done = try #require(log.firstIndex(of: "clipboard Png 20000000"))
+            #expect(move < done)
+            c.cancel()
+        }
+    }
+
     @Test(.timeLimit(.minutes(1))) func rejectsWrongCodeAndUnknownKey() async throws {
         try await withHost { port, _, lines in
             var (c, events) = connect(port, .code("AAAA-AAAA"))

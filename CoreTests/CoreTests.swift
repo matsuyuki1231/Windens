@@ -124,6 +124,31 @@ private func above(_ monitors: [WinMonitor] = [monitor("1", 0, 0, 1920, 1080, pr
         #expect(frame.type == .mouseButton && frame.payload == Data([0, 1]))
     }
 
+    @Test(arguments: [WinModifier.windows, .control, .alt]) func screenshotIsPressedCleanly(control: WinModifier) {
+        // ⌃⌘⇧4。⌘ は Ctrl、⌃ は設定による
+        let held: Set<WinKey> = [.scan(0x1D), .scan(0x36), control.key(right: false)]
+        var down = held, atS: Set<WinKey> = []
+        var winReleasedEarly = false
+        for case .key(let key, let isDown) in ScreenshotShortcut.inputs(held: held) {
+            if key == .scan(0x1F), isDown { atS = down }
+            if key == .extended(0x5B), !isDown, atS.isEmpty { winReleasedEarly = true }
+            if isDown { #expect(down.insert(key).inserted) } else { #expect(down.remove(key) != nil) }
+        }
+        #expect(atS == [.extended(0x5B), .scan(0x36)])
+        #expect(down.isEmpty && !winReleasedEarly)
+    }
+
+    @Test func reassemblesClipboardAndRejectsOverflow() throws {
+        var r = ClipboardReceiver()
+        #expect(try r.append(Data([1])) == nil)
+        try r.start(Data([1, 0, 0, 0, 3]))
+        #expect(try r.append(Data("ab".utf8)) == nil)
+        #expect(try r.append(Data("c".utf8)) == .text("abc"))
+        try r.start(Data([1, 0, 0, 0, 1]))
+        #expect(throws: ClipboardReceiver.Malformed.self) { _ = try r.append(Data([1, 2])) }
+        #expect(throws: ClipboardReceiver.Malformed.self) { try r.start(Data([2, 0x7F, 0, 0, 0])) }
+    }
+
     @Test func rejectsHugeFrames() {
         var d = FrameDecoder()
         d.append(Data([0xFF, 0xFF, 0xFF, 0xFF, 1]))
