@@ -221,7 +221,8 @@ private func above(_ monitors: [WinMonitor] = [monitor("1", 0, 0, 1920, 1080, pr
         }
         #expect(stage.roots.map(\.lastPathComponent) == ["d", "b", "c", "e"])
         #expect(RemoteFileStage.contains(stage.roots[0]))
-        #expect((try? Data(contentsOf: stage.roots[1])) == nil) // 待たずに読むと、空の中身ではなくエラーになる
+        // 読めないファイルは、macOS がほかのアプリのクリップボードから隠してしまう
+        #expect(stage.roots.allSatisfy { access($0.path, R_OK) == 0 })
         let file = stage.roots[0].appending(path: "a")
         #expect(await coordinatedRead(file) == content)
         #expect(try FileManager.default.attributesOfItem(atPath: file.path)[.modificationDate] as? Date == Date(timeIntervalSince1970: 1000))

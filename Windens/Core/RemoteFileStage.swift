@@ -80,9 +80,7 @@ nonisolated final class RemoteFileStage: @unchecked Sendable {
         let modified = min(max(file.modified, 0), 253_402_300_799)
         Self.setModified(handle, modified)
         guard file.size > 0 else { return }
-        // Finder 以外のアプリが待たずに読むと空の中身が渡るので、届くまで読めなくしておく。
-        // フォルダの中では、読めないものがあると Finder がコピーを始めない
-        if parts.count == 1 { fchmod(handle, 0) }
+        // 読めない権限にすると、macOS がほかのアプリからクリップボードの内容を隠し、Finder でも貼り付けられなくなる
         placeholders.append(Placeholder(url: url) { [weak self] in
             await self?.fill(url, index, file.size, modified)
         })
@@ -113,11 +111,9 @@ nonisolated final class RemoteFileStage: @unchecked Sendable {
     }
 
     private func download(_ url: URL, _ index: Int, _ size: Int64, _ modified: Double) async throws {
-        chmod(url.path, 0o600)
         let handle = open(url.path, O_WRONLY | O_NOFOLLOW)
         guard handle >= 0 else { throw Failure.cannotCreate }
         defer { Darwin.close(handle) }
-        fchmod(handle, 0)
         let read = read
         try await withThrowingTaskGroup(of: (offset: Int64, length: Int, data: Data).self) { group in
             var next: Int64 = 0
@@ -136,7 +132,6 @@ nonisolated final class RemoteFileStage: @unchecked Sendable {
             }
         }
         Self.setModified(handle, modified)
-        guard fchmod(handle, 0o644) == 0 else { throw Failure.cannotCreate }
     }
 
     private static func write(_ data: Data, to handle: Int32, at offset: Int64) throws {
