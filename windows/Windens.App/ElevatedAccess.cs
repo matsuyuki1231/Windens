@@ -53,19 +53,18 @@ internal sealed class ElevatedAccess(ElevatedRouter router) : IDisposable
         var folder = Directory.CreateTempSubdirectory("Windens-").FullName;
         try
         {
-            var path = Path.Combine(folder, ResourceName);
-            await using var resource = typeof(ElevatedAccess).Assembly.GetManifestResourceStream(ResourceName)!;
-            await using (var output = File.Create(path)) await resource.CopyToAsync(output);
-            // 管理者として起動するまでの間に差し替えられないよう、開いたまま中身を確かめる
-            await using var locked = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-            resource.Position = 0;
-            var expected = await SHA256.HashDataAsync(resource);
-            var actual = await SHA256.HashDataAsync(locked);
-            if (!expected.AsSpan().SequenceEqual(actual))
-                return (false, "ファイルを準備できませんでした。");
-            return await RunElevatedAsync(path, $"install \"{Environment.ProcessPath}\"");
+            // 管理者としてコピーし終えるまでに差し替えられないよう、どちらも開いたままにする
+            await using var service = await StageAsync(
+                typeof(ElevatedAccess).Assembly.GetManifestResourceStream(ResourceName)!, Path.Combine(folder, ResourceName));
+            var files = new List<(string, string)> { (service.Name, Path.GetFileName(Installation.ServicePath)) };
+            if (RunsFromInstallation) return await RunElevatedAsync(Script.Install([.. files]));
+
+            // ダウンロード元の印を引き継がないよう、中身だけを写したものを渡す
+            await using var app = await StageAsync(File.OpenRead(Environment.ProcessPath!), Path.Combine(folder, "Windens.exe"));
+            files.Add((app.Name, Path.GetFileName(Installation.AppPath)));
+            return await RunElevatedAsync(Script.Install([.. files]));
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException)
         {
             return (false, e.Message);
         }
@@ -76,20 +75,38 @@ internal sealed class ElevatedAccess(ElevatedRouter router) : IDisposable
         }
     }
 
-    public static Task<(bool Done, string? Error)> UninstallAsync() => RunElevatedAsync(Installation.ServicePath, "uninstall");
+    public static Task<(bool Done, string? Error)> UninstallAsync() => RunElevatedAsync(Script.Uninstall());
 
-    private static async Task<(bool, string?)> RunElevatedAsync(string path, string arguments)
+    private static InstallScript Script => new(Environment.SystemDirectory, Installation.Folder, Installation.ServiceName);
+
+    /// <summary>path に写し、書き換えも削除もできない状態で開いて、中身が同じことを確かめてから返す。</summary>
+    private static async Task<FileStream> StageAsync(Stream source, string path)
+    {
+        await using var _ = source;
+        await using (var output = File.Create(path)) await source.CopyToAsync(output);
+        var locked = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        source.Position = 0;
+        var (expected, actual) = (await SHA256.HashDataAsync(source), await SHA256.HashDataAsync(locked));
+        if (expected.AsSpan().SequenceEqual(actual)) return locked;
+        await locked.DisposeAsync();
+        throw new IOException("ファイルを準備できませんでした。");
+    }
+
+    private static async Task<(bool, string?)> RunElevatedAsync(string arguments)
     {
         try
         {
-            using var process = Process.Start(new ProcessStartInfo(path, arguments) { UseShellExecute = true, Verb = "runas" });
+            using var process = Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "cmd.exe"), arguments)
+            {
+                UseShellExecute = true, Verb = "runas", WindowStyle = ProcessWindowStyle.Hidden,
+            });
             if (process is null) return (false, "起動できませんでした。");
             await process.WaitForExitAsync();
             return process.ExitCode switch
             {
                 0 => (true, null),
-                2 => (false, "ファイルをコピーできませんでした。ほかのユーザーがWindensを使用中でないか確認してください。"),
-                3 => (false, "サービスを変更できませんでした。Windowsを再起動してからもう一度お試しください。"),
+                InstallScript.CopyFailed => (false, "ファイルをコピーできませんでした。ほかのユーザーがWindensを使用中でないか確認してください。"),
+                InstallScript.ServiceFailed => (false, "サービスを変更できませんでした。Windowsを再起動してからもう一度お試しください。"),
                 var code => (false, $"失敗しました ({code})。"),
             };
         }

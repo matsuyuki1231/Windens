@@ -236,6 +236,12 @@ nonisolated final class InputCapture: @unchecked Sendable {
             }
             return true
         }
+        // ⌘⌫ は Delete に置き換える。⌫ だけを押している途中で ⌘ が加わった場合は変えない
+        let modifiers = event.flags.intersection([.maskCommand, .maskShift, .maskControl, .maskAlternate])
+        if code == 0x33, modifiers == .maskCommand, pressedKeys[code] == nil {
+            DeleteShortcut.inputs(command: Set([0x37, 0x36].compactMap { pressedKeys[$0] })).forEach { send?($0) }
+            return true
+        }
         guard let key = pressedKeys[code] ?? options.keyMap.winKey(for: code) else { return true }
         pressedKeys[code] = key
         send?(.key(key, down: true))

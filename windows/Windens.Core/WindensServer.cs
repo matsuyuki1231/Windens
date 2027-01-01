@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
@@ -48,7 +49,11 @@ public sealed class WindensServer(ServerIdentity identity, PairingManager pairin
         _listener.Start();
         Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
         pairing.ClientRemoved += OnClientRemoved;
-        if (clipboard is not null) clipboard.Changed += OnClipboardChanged;
+        if (clipboard is not null)
+        {
+            clipboard.Changed += OnClipboardChanged;
+            clipboard.FilesCopied += OnFilesCopied;
+        }
         _ = AcceptLoopAsync(_listener);
         try
         {
@@ -71,7 +76,11 @@ public sealed class WindensServer(ServerIdentity identity, PairingManager pairin
     public void Dispose()
     {
         pairing.ClientRemoved -= OnClientRemoved;
-        if (clipboard is not null) clipboard.Changed -= OnClipboardChanged;
+        if (clipboard is not null)
+        {
+            clipboard.Changed -= OnClipboardChanged;
+            clipboard.FilesCopied -= OnFilesCopied;
+        }
         _stop.Cancel();
         _listener?.Dispose();
         _discovery?.Dispose();
@@ -89,6 +98,21 @@ public sealed class WindensServer(ServerIdentity identity, PairingManager pairin
         if (_active is not { ClipboardEnabled: true } session || !content.IsSendable) return;
         try { await session.SendClipboardAsync(content).ConfigureAwait(false); }
         catch (Exception e) when (IsConnectionError(e)) { }
+    }
+
+    private async void OnFilesCopied(IReadOnlyList<string> paths)
+    {
+        if (_active is not { ClipboardEnabled: true } session) return;
+        try { await session.SendFileOfferAsync(paths).ConfigureAwait(false); }
+        catch (Exception e) when (IsConnectionError(e)) { }
+    }
+
+    private async Task AnswerAsync(Session session, Frame request)
+    {
+        try { await session.Offers.HandleAsync(request, data => session.SendAsync(data, session.Token)).ConfigureAwait(false); }
+        catch (InvalidDataException) { session.Cancel(); }
+        catch (Exception e) when (IsConnectionError(e)) { }
+        catch (Exception e) { Log?.Invoke($"予期しないエラー: {e}"); }
     }
 
     private async Task AcceptLoopAsync(TcpListener listener)
@@ -231,10 +255,29 @@ public sealed class WindensServer(ServerIdentity identity, PairingManager pairin
                         await session.SendAsync(Wire.Encode(FrameType.Pong, []), session.Token).ConfigureAwait(false);
                         break;
                     case FrameType.Json:
-                        if (Wire.ParseControl(frame) is { T: "clipboard", Enabled: { } enabled }) session.ClipboardEnabled = enabled;
+                        if (Wire.ParseControl(frame) is { T: "clipboard", Enabled: { } enabled })
+                        {
+                            session.ClipboardEnabled = enabled;
+                            if (!enabled)
+                            {
+                                clipboard?.ClearFiles();
+                                session.Offers.Clear();
+                            }
+                        }
                         break;
                     case FrameType.ClipboardStart or FrameType.ClipboardData:
                         if (incoming.Handle(frame) is { } content && session.ClipboardEnabled) clipboard?.Set(content);
+                        break;
+                    case FrameType.FileOffer:
+                        if (frame.Payload.Length != 4) throw new InvalidDataException("bad file offer");
+                        if (session.ClipboardEnabled)
+                            clipboard?.SetFiles(new RemoteFiles(session.Files, BinaryPrimitives.ReadUInt32BigEndian(frame.Payload)));
+                        break;
+                    case FrameType.FileData:
+                        session.Files.Handle(frame);
+                        break;
+                    case FrameType.FileList or FrameType.FileRead:
+                        _ = AnswerAsync(session, frame);
                         break;
                     default:
                         dispatcher.Handle(frame);
@@ -244,9 +287,12 @@ public sealed class WindensServer(ServerIdentity identity, PairingManager pairin
         }
         finally
         {
+            session.Files.Close();
+            session.Offers.Dispose();
             try { dispatcher.Release(); }
             finally
             {
+                clipboard?.ClearFiles();
                 Interlocked.CompareExchange(ref _active, null, session);
                 session.Finished.TrySetResult();
                 StatusChanged?.Invoke();
@@ -276,16 +322,27 @@ public sealed class WindensServer(ServerIdentity identity, PairingManager pairin
         e is IOException or SocketException or OperationCanceledException or ObjectDisposedException
             or AuthenticationException or JsonException or InvalidDataException;
 
-    private sealed class Session(SslStream stream, string clientId, string name, CancellationToken stop)
+    private sealed class Session
     {
-        private readonly CancellationTokenSource _cts = CancellationTokenSource.CreateLinkedTokenSource(stop);
+        private readonly CancellationTokenSource _cts;
         private readonly SemaphoreSlim _write = new(1);
         private int _clipboardVersion;
         private volatile bool _clipboardEnabled;
 
-        public SslStream Stream => stream;
-        public string ClientId => clientId;
-        public string Name => name;
+        public Session(SslStream stream, string clientId, string name, CancellationToken stop)
+        {
+            (Stream, ClientId, Name) = (stream, clientId, name);
+            _cts = CancellationTokenSource.CreateLinkedTokenSource(stop);
+            Files = new FileTransfer(frame => SendAsync(frame, Token));
+        }
+
+        public SslStream Stream { get; }
+        public string ClientId { get; }
+        public string Name { get; }
+        /// <summary>Mac でコピーされたファイルの取り寄せ。</summary>
+        public FileTransfer Files { get; }
+        /// <summary>Windows でコピーされ、Mac に渡すファイル。</summary>
+        public FileOffers Offers { get; } = new();
         public CancellationToken Token => _cts.Token;
         public TaskCompletionSource Finished { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -305,16 +362,25 @@ public sealed class WindensServer(ServerIdentity identity, PairingManager pairin
                 {
                     // 書き込み権を得てから確かめ、新しい内容の途中に古い断片が混ざらないようにする
                     if (Volatile.Read(ref _clipboardVersion) != version) return;
-                    await stream.WriteAsync(frame, Token).ConfigureAwait(false);
+                    await Stream.WriteAsync(frame, Token).ConfigureAwait(false);
                 }
                 finally { _write.Release(); }
             }
         }
 
+        /// <summary>ファイルがコピーされたことだけを伝える。送信中だったクリップボードより新しいので、そちらはやめる。</summary>
+        public Task SendFileOfferAsync(IReadOnlyList<string> paths)
+        {
+            Interlocked.Increment(ref _clipboardVersion);
+            var payload = new byte[4];
+            BinaryPrimitives.WriteUInt32BigEndian(payload, Offers.Add(paths));
+            return SendAsync(Wire.Encode(FrameType.FileOffer, payload), Token);
+        }
+
         public async Task SendAsync(byte[] data, CancellationToken ct)
         {
             await _write.WaitAsync(ct).ConfigureAwait(false);
-            try { await stream.WriteAsync(data, ct).ConfigureAwait(false); }
+            try { await Stream.WriteAsync(data, ct).ConfigureAwait(false); }
             finally { _write.Release(); }
         }
     }

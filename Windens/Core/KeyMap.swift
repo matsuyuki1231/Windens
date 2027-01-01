@@ -132,3 +132,18 @@ nonisolated enum ScreenshotShortcut {
         return result + chord.map { .key($0, down: false) }
     }
 }
+
+/// ⌘⌫ の代わりに送る Delete。
+nonisolated enum DeleteShortcut {
+    /// `command` は ⌘ として Windows 側で今押されているキー。
+    /// Ctrl+Delete などにならないよう一度離し、続けて ⌘Z などを押せるよう元に戻す。
+    static func inputs(command: Set<WinKey>) -> [RemoteInput] {
+        func set(_ down: Bool) -> [RemoteInput] { command.map { .key($0, down: down) } }
+        // Windows キーや Alt を単独で離すと、スタートメニューなどが開く。割り当てのないキーを挟んで防ぐ
+        let opensMenu = !command.isSubset(of: [WinModifier.control.key(right: false), WinModifier.control.key(right: true)])
+        let mask = opensMenu ? tap(.virtual(0xE8)) : []
+        return mask + set(false) + tap(.extended(0x53)) + set(true) + mask
+    }
+
+    private static func tap(_ key: WinKey) -> [RemoteInput] { [.key(key, down: true), .key(key, down: false)] }
+}
