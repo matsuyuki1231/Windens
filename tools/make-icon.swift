@@ -30,13 +30,13 @@ func png(_ c: CGContext) -> Data {
 let line = bitmap(1024)
 line.interpolationQuality = .high
 line.draw(art, in: CGRect(x: 0, y: 0, width: 1024, height: 1024))
-let ink = 128 // 線のグレー
+let ink = 128 // 線とみなす濃さ。RGBの最小値がこれ以下なら不透明にする
 let bytes = line.data!.assumingMemoryBound(to: UInt8.self)
 for y in 0..<1024 {
     for x in 0..<1024 {
         let p = bytes + y * line.bytesPerRow + x * 4
-        let alpha = min(255, (255 - Int(p[0])) * 255 / (255 - ink))
-        for i in 0..<3 { p[i] = UInt8(ink * alpha / 255) }
+        let alpha = min(255, (255 - Int(min(p[0], p[1], p[2]))) * 255 / (255 - ink))
+        for i in 0..<3 { p[i] = UInt8(max(0, Int(p[i]) - (255 - alpha))) } // 混ざった白を引く
         p[3] = UInt8(alpha)
     }
 }
