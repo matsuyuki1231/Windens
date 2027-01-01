@@ -149,6 +149,41 @@ private func above(_ monitors: [WinMonitor] = [monitor("1", 0, 0, 1920, 1080, pr
         #expect(throws: ClipboardReceiver.Malformed.self) { try r.start(Data([2, 0x7F, 0, 0, 0])) }
     }
 
+    @Test func fileOffersServeOnlyWhatWasCopied() async throws {
+        let base = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: base.appending(path: "f/sub"), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        try Data("secret".utf8).write(to: base.appending(path: "secret"))
+        try Data("hello".utf8).write(to: base.appending(path: "f/sub/a.txt"))
+        try FileManager.default.createSymbolicLink(at: base.appending(path: "f/link"), withDestinationURL: base.appending(path: "secret"))
+
+        let offers = FileOffers()
+        func ask(_ type: [UInt32]) async throws -> Data? {
+            let payload = type.map(Wire.int32).reduce(Data(), +)
+            let request = type.count == 2 ? try FileRequest(list: payload) : try FileRequest(read: payload)
+            return await withCheckedContinuation { c in offers.handle(request) { c.resume(returning: $0) } }
+        }
+        let first = offers.add([base.appending(path: "f")])
+        #expect(try await ask([1, first, 2, 0, 0, 5]) == nil) // 一覧を取る前
+        let list = String(decoding: try #require(try await ask([1, first])), as: UTF8.self)
+        #expect(list.contains("a.txt") && !list.contains("link"))
+        #expect(try await ask([1, first, 2, 0, 1, 100]) == Data("ello".utf8))
+        #expect(try await ask([1, first, 1, 0, 0, 5]) == nil) // フォルダ
+        #expect(try await ask([1, first, 9, 0, 0, 5]) == nil)
+        // 読み取る前にリンクへ差し替えられても、先は読まない
+        try FileManager.default.removeItem(at: base.appending(path: "f/sub/a.txt"))
+        try FileManager.default.createSymbolicLink(at: base.appending(path: "f/sub/a.txt"), withDestinationURL: base.appending(path: "secret"))
+        #expect(try await ask([1, first, 2, 0, 0, 5]) == nil)
+
+        let second = offers.add([base.appending(path: "secret")])
+        #expect(try await ask([1, first]) != nil) // 貼り付けの途中
+        let third = offers.add([base.appending(path: "f")])
+        #expect(try await ask([1, second]) == nil) // 使われないまま置き換えられた
+        offers.clear()
+        #expect(try await ask([1, third]) == nil)
+        #expect(throws: FileRequest.Malformed.self) { _ = try FileRequest(read: Data(repeating: 0xFF, count: 24)) }
+    }
+
     @Test func rejectsHugeFrames() {
         var d = FrameDecoder()
         d.append(Data([0xFF, 0xFF, 0xFF, 0xFF, 1]))

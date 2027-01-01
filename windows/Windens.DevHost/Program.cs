@@ -1,4 +1,5 @@
 // 受信した入力を標準出力に書くだけの開発用ホスト。入力は再生しないので、Mac 上でも通信を確認できる。
+using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using Windens.Core;
 
@@ -34,6 +35,30 @@ sealed class EchoClipboard : IClipboardBridge
         Console.WriteLine($"clipboard {content.Kind} {content.Data.Length}");
         Changed?.Invoke(content);
     }
+
+    /// すぐに全部を貼り付けたことにして、届いた内容のハッシュを書く。
+    public void SetFiles(RemoteFiles files) => _ = Task.Run(async () =>
+    {
+        try
+        {
+            var list = await files.ListAsync();
+            for (var i = 0; i < list.Count; i++)
+            {
+                var (file, hash, buffer) = (list[i], IncrementalHash.CreateHash(HashAlgorithmName.SHA256), new byte[100_000]);
+                var (reader, position) = (files.OpenRead(i, file.Size), 0L);
+                while (await reader.ReadAsync(position, buffer) is var n and > 0)
+                {
+                    hash.AppendData(buffer, 0, n);
+                    position += n;
+                }
+                Console.WriteLine($"file {file.Path} {(file.IsDirectory ? "dir" : Convert.ToHexStringLower(hash.GetHashAndReset()))}");
+            }
+            Console.WriteLine("files done");
+        }
+        catch (Exception e) { Console.WriteLine($"files failed {e.GetType().Name}"); }
+    });
+
+    public void ClearFiles() => Console.WriteLine("files cleared");
 }
 
 sealed class ConsoleSink : IInputSink

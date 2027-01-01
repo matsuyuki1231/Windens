@@ -9,13 +9,15 @@ nonisolated final class ClipboardMonitor: @unchecked Sendable {
     private var changeCount = 0
     private var last: ClipboardContent?
     private var onChange: (@Sendable (ClipboardContent) -> Void)?
+    private var onFiles: (@Sendable ([URL]) -> Void)?
 
     init(pasteboard: NSPasteboard = .general) { self.pasteboard = pasteboard }
 
     /// 開始した時点の内容は送らない。
-    func start(onChange: @escaping @Sendable (ClipboardContent) -> Void) {
+    func start(onChange: @escaping @Sendable (ClipboardContent) -> Void, onFiles: @escaping @Sendable ([URL]) -> Void) {
         queue.async { [self] in
             self.onChange = onChange
+            self.onFiles = onFiles
             guard timer == nil else { return }
             changeCount = pasteboard.changeCount
             let timer = DispatchSource.makeTimerSource(queue: queue)
@@ -31,6 +33,7 @@ nonisolated final class ClipboardMonitor: @unchecked Sendable {
             timer?.cancel()
             timer = nil
             onChange = nil
+            onFiles = nil
             last = nil
         }
     }
@@ -61,17 +64,34 @@ nonisolated final class ClipboardMonitor: @unchecked Sendable {
     private func check() {
         guard let onChange, pasteboard.changeCount != changeCount else { return }
         changeCount = pasteboard.changeCount
+        if let urls = readFiles() {
+            last = nil // この後、前と同じ内容がコピーされても送る
+            onFiles?(urls)
+            return
+        }
         // クリップボード管理ソフトなどが同じ内容を書き直しても、送り返さない
         guard let content = read(), content.isSendable, content != last else { return }
         last = content
         onChange(content)
     }
 
-    private func read() -> ClipboardContent? {
+    /// 読み取ってよい内容の種類。パスワード管理ソフトなどが、記録しないでほしいという印 (nspasteboard.org) を付けていれば空。
+    private var readableTypes: Set<String> {
         let types = Set((pasteboard.types ?? []).map(\.rawValue))
-        // パスワード管理ソフトなどが付ける、記録しないでほしいという印 (nspasteboard.org)
-        let hidden: Set = ["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType"]
-        guard types.isDisjoint(with: hidden), !types.contains(NSPasteboard.PasteboardType.fileURL.rawValue) else { return nil }
+        return types.isDisjoint(with: ["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType"]) ? types : []
+    }
+
+    private func readFiles() -> [URL]? {
+        guard readableTypes.contains(NSPasteboard.PasteboardType.fileURL.rawValue),
+              let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [NSURL]
+        else { return nil }
+        let paths = urls.compactMap { $0.filePathURL }
+        return paths.isEmpty ? nil : paths
+    }
+
+    private func read() -> ClipboardContent? {
+        let types = readableTypes
+        guard !types.isEmpty, !types.contains(NSPasteboard.PasteboardType.fileURL.rawValue) else { return nil }
         if let text = pasteboard.string(forType: .string), !text.isEmpty { return .text(text) }
         if let png = pasteboard.data(forType: .png) { return ClipboardContent(kind: .png, data: png) }
         guard let tiff = pasteboard.data(forType: .tiff),

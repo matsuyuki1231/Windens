@@ -181,4 +181,63 @@ public class CoreTests
         }
         Assert.Throws<ArgumentException>(() => script.Install((@"C:\%TEMP%\s.exe", "s.exe")));
     }
+
+    [Theory]
+    [InlineData("a/b.txt", @"a\b.txt")]
+    [InlineData("a:b\\c?.txt", "a_b_c_.txt")]
+    [InlineData("..\\..\\x", ".._.._x")]
+    [InlineData("con.txt/end. ", @"_con.txt\end__")]
+    [InlineData("か\u3099", "が")]
+    public void FileNamesBecomeValidOnWindows(string path, string expected) => Assert.Equal(expected, RemoteFileName.ToWindows(path));
+
+    [Theory]
+    [InlineData("../x")]
+    [InlineData("a/../../x")]
+    [InlineData("/x")]
+    [InlineData("a//x")]
+    [InlineData("")]
+    public void FileNamesCannotEscapeTheDestination(string path) =>
+        Assert.Throws<InvalidDataException>(() => RemoteFileName.ToWindows(path));
+
+    [Fact]
+    public void BuildsFileGroupDescriptor()
+    {
+        var time = new DateTimeOffset(2027, 1, 2, 3, 4, 5, TimeSpan.Zero);
+        var data = FileGroupDescriptor.Build([new("d", true, 0, time), new(@"d\x", false, 0x1_0000_0002, time)]);
+        Assert.Equal(4 + 2 * 592, data.Length);
+        Assert.Equal(2, BitConverter.ToInt32(data));
+        Assert.Equal(0x10u, BitConverter.ToUInt32(data, 4 + 36));
+        var second = 4 + 592;
+        Assert.Equal(0x80004064u, BitConverter.ToUInt32(data, second));
+        Assert.Equal(time.UtcDateTime, DateTime.FromFileTimeUtc(BitConverter.ToInt64(data, second + 56)));
+        Assert.Equal((1u, 2u), (BitConverter.ToUInt32(data, second + 64), BitConverter.ToUInt32(data, second + 68)));
+        Assert.Equal("d\\x\0", System.Text.Encoding.Unicode.GetString(data, second + 72, 8));
+    }
+
+    [Fact]
+    public async Task FileReaderHandlesSeeksAndRejectsShortData()
+    {
+        var content = new byte[RemoteFileReader.BlockSize * 3 + 10];
+        new Random(1).NextBytes(content);
+        var reader = new RemoteFileReader(content.Length, (o, n) => Task.FromResult(content.AsSpan((int)o, n).ToArray()));
+        foreach (var position in new[] { 0, RemoteFileReader.BlockSize * 3 - 5, 7, content.Length })
+        {
+            var buffer = new byte[RemoteFileReader.BlockSize + 100];
+            var n = await reader.ReadAsync(position, buffer);
+            Assert.Equal(Math.Min(buffer.Length, content.Length - position), n);
+            Assert.Equal(content.AsSpan(position, n).ToArray(), buffer[..n]);
+        }
+        var shrunk = new RemoteFileReader(10, (_, _) => Task.FromResult(new byte[3]));
+        await Assert.ThrowsAsync<IOException>(() => shrunk.ReadAsync(0, new byte[10]));
+    }
+
+    [Fact]
+    public async Task FileTransferFailsPendingRequestsOnClose()
+    {
+        var transfer = new FileTransfer(_ => Task.CompletedTask);
+        var waiting = transfer.ListAsync(1);
+        transfer.Close();
+        await Assert.ThrowsAsync<IOException>(() => waiting);
+        await Assert.ThrowsAsync<IOException>(() => transfer.ListAsync(1));
+    }
 }

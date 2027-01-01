@@ -23,6 +23,7 @@ internal sealed class WindowsClipboard : IClipboardBridge, IDisposable
 
     private readonly Dispatcher _dispatcher = Dispatcher.CurrentDispatcher;
     private readonly HwndSource _window;
+    private readonly FileClipboard _files = new();
     private uint _ownSequence;
     private ClipboardContent? _last;
 
@@ -39,7 +40,21 @@ internal sealed class WindowsClipboard : IClipboardBridge, IDisposable
     {
         Native.RemoveClipboardFormatListener(_window.Handle);
         _window.Dispose();
+        _files.Dispose();
     }
+
+    public void SetFiles(RemoteFiles files) => _dispatcher.BeginInvoke(async () =>
+    {
+        try
+        {
+            await _files.SetAsync(files);
+            _ownSequence = Native.GetClipboardSequenceNumber();
+            _last = null; // 前と同じ内容がコピーされても送る
+        }
+        catch (Exception e) when (IsExpected(e)) { }
+    });
+
+    public void ClearFiles() => _files.Clear();
 
     public void Set(ClipboardContent content) => _dispatcher.BeginInvoke(async () =>
     {
@@ -84,7 +99,8 @@ internal sealed class WindowsClipboard : IClipboardBridge, IDisposable
 
     private static ClipboardContent? Read()
     {
-        if (Clipboard.GetDataObject() is not { } data || IsPrivate(data) || data.GetDataPresent(DataFormats.FileDrop)) return null;
+        if (Clipboard.GetDataObject() is not { } data || IsPrivate(data) 
+            || data.GetDataPresent(DataFormats.FileDrop) || data.GetDataPresent("FileGroupDescriptorW")) return null;
         if (data.GetDataPresent(DataFormats.UnicodeText) && data.GetData(DataFormats.UnicodeText) is string { Length: > 0 } text)
             return new ClipboardContent(ClipboardKind.Text, Encoding.UTF8.GetBytes(text.ReplaceLineEndings("\n")));
         if (data.GetDataPresent(PngFormat) && data.GetData(PngFormat) is MemoryStream png)

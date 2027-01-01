@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
@@ -231,10 +232,22 @@ public sealed class WindensServer(ServerIdentity identity, PairingManager pairin
                         await session.SendAsync(Wire.Encode(FrameType.Pong, []), session.Token).ConfigureAwait(false);
                         break;
                     case FrameType.Json:
-                        if (Wire.ParseControl(frame) is { T: "clipboard", Enabled: { } enabled }) session.ClipboardEnabled = enabled;
+                        if (Wire.ParseControl(frame) is { T: "clipboard", Enabled: { } enabled })
+                        {
+                            session.ClipboardEnabled = enabled;
+                            if (!enabled) clipboard?.ClearFiles();
+                        }
                         break;
                     case FrameType.ClipboardStart or FrameType.ClipboardData:
                         if (incoming.Handle(frame) is { } content && session.ClipboardEnabled) clipboard?.Set(content);
+                        break;
+                    case FrameType.FileOffer:
+                        if (frame.Payload.Length != 4) throw new InvalidDataException("bad file offer");
+                        if (session.ClipboardEnabled)
+                            clipboard?.SetFiles(new RemoteFiles(session.Files, BinaryPrimitives.ReadUInt32BigEndian(frame.Payload)));
+                        break;
+                    case FrameType.FileData:
+                        session.Files.Handle(frame);
                         break;
                     default:
                         dispatcher.Handle(frame);
@@ -244,9 +257,11 @@ public sealed class WindensServer(ServerIdentity identity, PairingManager pairin
         }
         finally
         {
+            session.Files.Close();
             try { dispatcher.Release(); }
             finally
             {
+                clipboard?.ClearFiles();
                 Interlocked.CompareExchange(ref _active, null, session);
                 session.Finished.TrySetResult();
                 StatusChanged?.Invoke();
@@ -276,16 +291,24 @@ public sealed class WindensServer(ServerIdentity identity, PairingManager pairin
         e is IOException or SocketException or OperationCanceledException or ObjectDisposedException
             or AuthenticationException or JsonException or InvalidDataException;
 
-    private sealed class Session(SslStream stream, string clientId, string name, CancellationToken stop)
+    private sealed class Session
     {
-        private readonly CancellationTokenSource _cts = CancellationTokenSource.CreateLinkedTokenSource(stop);
+        private readonly CancellationTokenSource _cts;
         private readonly SemaphoreSlim _write = new(1);
         private int _clipboardVersion;
         private volatile bool _clipboardEnabled;
 
-        public SslStream Stream => stream;
-        public string ClientId => clientId;
-        public string Name => name;
+        public Session(SslStream stream, string clientId, string name, CancellationToken stop)
+        {
+            (Stream, ClientId, Name) = (stream, clientId, name);
+            _cts = CancellationTokenSource.CreateLinkedTokenSource(stop);
+            Files = new FileTransfer(frame => SendAsync(frame, Token));
+        }
+
+        public SslStream Stream { get; }
+        public string ClientId { get; }
+        public string Name { get; }
+        public FileTransfer Files { get; }
         public CancellationToken Token => _cts.Token;
         public TaskCompletionSource Finished { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -305,7 +328,7 @@ public sealed class WindensServer(ServerIdentity identity, PairingManager pairin
                 {
                     // 書き込み権を得てから確かめ、新しい内容の途中に古い断片が混ざらないようにする
                     if (Volatile.Read(ref _clipboardVersion) != version) return;
-                    await stream.WriteAsync(frame, Token).ConfigureAwait(false);
+                    await Stream.WriteAsync(frame, Token).ConfigureAwait(false);
                 }
                 finally { _write.Release(); }
             }
@@ -314,7 +337,7 @@ public sealed class WindensServer(ServerIdentity identity, PairingManager pairin
         public async Task SendAsync(byte[] data, CancellationToken ct)
         {
             await _write.WaitAsync(ct).ConfigureAwait(false);
-            try { await stream.WriteAsync(data, ct).ConfigureAwait(false); }
+            try { await Stream.WriteAsync(data, ct).ConfigureAwait(false); }
             finally { _write.Release(); }
         }
     }

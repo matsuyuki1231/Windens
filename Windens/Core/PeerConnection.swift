@@ -26,6 +26,7 @@ nonisolated final class PeerConnection: @unchecked Sendable {
         case ready(serverID: String, name: String, newKey: Data?)
         case monitors([WinMonitor])
         case clipboard(ClipboardContent)
+        case fileRequest(FileRequest)
         case closed(Failure)
     }
 
@@ -48,6 +49,8 @@ nonisolated final class PeerConnection: @unchecked Sendable {
     private var timer: DispatchSourceTimer?
     private var incoming = ClipboardReceiver()
     private var outgoing: (content: ClipboardContent, offset: Int)?
+    private var fileReplies: [(id: UInt32, data: Data, offset: Int)] = []
+    private var sentFileLast = false
     private var isSendingChunk = false
 
     init(host: String, port: UInt16, credential: Credential, clientID: String, clientName: String,
@@ -120,11 +123,50 @@ nonisolated final class PeerConnection: @unchecked Sendable {
         }
     }
 
+    /// ファイルがコピーされたことだけを伝える。名前や中身は、貼り付けられたときに要求される。
+    func sendFileOffer(_ id: UInt32) {
+        queue.async { [self] in
+            guard isReady else { return }
+            outgoing = nil // 送信中だったものより新しい
+            sendFrame(Wire.frame(.fileOffer, Wire.int32(id)))
+        }
+    }
+
+    /// 要求された内容を返す。応じられないときは nil。
+    func reply(to request: FileRequest, _ data: Data?) {
+        queue.async { [self] in
+            guard isReady else { return }
+            guard let data else { return sendFrame(Wire.frame(.fileData, Wire.int32(request.id) + [2])) }
+            fileReplies.append((request.id, data, 0))
+            sendNextChunk()
+        }
+    }
+
+    private func nextChunk() -> Data? {
+        // 両方あるときは交互に送る
+        if !sentFileLast, let frame = nextFileChunk() { sentFileLast = true; return frame }
+        if let frame = nextClipboardChunk() { sentFileLast = false; return frame }
+        return nextFileChunk()
+    }
+
+    private func nextClipboardChunk() -> Data? {
+        guard let (content, offset) = outgoing else { return nil }
+        guard let frame = content.chunkFrame(at: offset) else { outgoing = nil; return nil }
+        outgoing?.offset = offset + ClipboardContent.chunkSize
+        return frame
+    }
+
+    private func nextFileChunk() -> Data? {
+        guard let (id, data, offset) = fileReplies.first else { return nil }
+        let chunk = data.dropFirst(offset).prefix(ClipboardContent.chunkSize)
+        let isLast = offset + chunk.count == data.count
+        if isLast { fileReplies.removeFirst() } else { fileReplies[0].offset += chunk.count }
+        return Wire.frame(.fileData, Wire.int32(id) + [isLast ? 1 : 0] + chunk)
+    }
+
     /// 1 つ送り終えるたびに次を送る。一度に積むと、その後の入力が待たされる。
     private func sendNextChunk() {
-        guard !isSendingChunk, !isClosed, let (content, offset) = outgoing else { return }
-        guard let frame = content.chunkFrame(at: offset) else { outgoing = nil; return }
-        outgoing?.offset = offset + ClipboardContent.chunkSize
+        guard !isSendingChunk, !isClosed, let frame = nextChunk() else { return }
         isSendingChunk = true
         connection.send(content: frame, completion: .contentProcessed { [weak self] error in
             guard let self else { return }
@@ -176,6 +218,8 @@ nonisolated final class PeerConnection: @unchecked Sendable {
         case .clipboardData where isReady:
             if let content = try incoming.append(frame.payload) { onEvent(.clipboard(content)) }
             return
+        case .fileList where isReady: return onEvent(.fileRequest(try FileRequest(list: frame.payload)))
+        case .fileRead where isReady: return onEvent(.fileRequest(try FileRequest(read: frame.payload)))
         case .json: break
         default: return
         }

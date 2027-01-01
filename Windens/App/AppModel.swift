@@ -61,6 +61,7 @@ struct Preferences: Codable, Equatable {
     }
 
     private let clipboard = ClipboardMonitor()
+    private let files = FileOffers()
     private var isConnected = false
     private var wasRejected = false
     private var connection: PeerConnection?
@@ -165,6 +166,7 @@ struct Preferences: Codable, Equatable {
         monitors = []
         capture.setSink(nil)
         clipboard.stop()
+        files.clear()
         refreshLayout()
     }
 
@@ -185,6 +187,9 @@ struct Preferences: Codable, Equatable {
             if preferences.sharesClipboard { applyClipboardSharing() }
         case .clipboard(let content):
             if preferences.sharesClipboard { clipboard.set(content) }
+        case .fileRequest(let request):
+            guard let connection else { return }
+            files.handle(request) { connection.reply(to: request, $0) }
         case .monitors(let list):
             monitors = list
             refreshLayout()
@@ -262,9 +267,10 @@ struct Preferences: Codable, Equatable {
         guard isConnected, let connection else { return }
         connection.setClipboardSharing(preferences.sharesClipboard)
         if preferences.sharesClipboard {
-            clipboard.start { connection.send($0) }
+            clipboard.start { connection.send($0) } onFiles: { [files] in connection.sendFileOffer(files.add($0)) }
         } else {
             clipboard.stop()
+            files.clear()
         }
     }
 

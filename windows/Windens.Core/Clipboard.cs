@@ -29,6 +29,12 @@ public interface IClipboardBridge
 {
     event Action<ClipboardContent>? Changed;
     void Set(ClipboardContent content);
+
+    /// <summary>Mac でファイルがコピーされた。貼り付けられたときに取り寄せる。</summary>
+    void SetFiles(RemoteFiles files);
+
+    /// <summary>取り寄せられなくなったので、SetFiles の内容が残っていれば取り下げる。</summary>
+    void ClearFiles();
 }
 
 /// <summary>分割されたフレームを組み立てる。途中で次の内容が始まったら、前の分は捨てる。</summary>
