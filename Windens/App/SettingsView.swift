@@ -102,7 +102,7 @@ struct SettingsView: View {
         } header: {
             Text("Windowsでのキー割り当て")
         } footer: {
-            Text("Windowsの操作中に⌘⇧4または⌃⌘⇧4を押すと、Windowsのスクリーンショット(Win+Shift+S)になります。")
+            Text("Windowsの操作中に⌘⇧4または⌃⌘⇧4を押すと、Windowsのスクリーンショット(Win+Shift+S)になります。⌘⌫はDeleteになります。")
         }
     }
 

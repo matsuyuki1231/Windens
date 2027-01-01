@@ -138,6 +138,21 @@ private func above(_ monitors: [WinMonitor] = [monitor("1", 0, 0, 1920, 1080, pr
         #expect(down.isEmpty && !winReleasedEarly)
     }
 
+    @Test(arguments: WinModifier.allCases) func deleteIsPressedAloneAndCommandIsRestored(command: WinModifier) {
+        let held: Set<WinKey> = [command.key(right: false)]
+        let inputs = DeleteShortcut.inputs(command: held)
+        var down = held
+        for (index, input) in inputs.enumerated() {
+            guard case .key(let key, let isDown) = input else { continue }
+            if key == .extended(0x53), isDown { #expect(down.isEmpty) }
+            // ⌘ の割り当てを離す直前に別のキーを挟まないと、スタートメニューなどが開く
+            if held.contains(key), !isDown, command != .control { #expect(index > 0 && inputs[index - 1] == .key(.virtual(0xE8), down: false)) }
+            if isDown { #expect(down.insert(key).inserted) } else { #expect(down.remove(key) != nil) }
+        }
+        #expect(down == held)
+        #expect(command == .control || inputs.last == .key(.virtual(0xE8), down: false))
+    }
+
     @Test func reassemblesClipboardAndRejectsOverflow() throws {
         var r = ClipboardReceiver()
         #expect(try r.append(Data([1])) == nil)
