@@ -1,0 +1,9 @@
+.DS_Store
+.dotnet/
+.build/
+build/
+DerivedData/
+xcuserdata/
+bin/
+obj/
+dist/

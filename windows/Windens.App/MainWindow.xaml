@@ -1,0 +1,33 @@
+<Window x:Class="Windens.App.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Windens" Width="440" SizeToContent="Height" ResizeMode="CanMinimize"
+        WindowStartupLocation="CenterScreen" FontFamily="Yu Gothic UI" FontSize="14">
+    <StackPanel Margin="24">
+        <TextBlock x:Name="StatusText" FontSize="20" FontWeight="SemiBold" TextWrapping="Wrap" />
+        <TextBlock x:Name="AddressText" Foreground="#555" Margin="0,6,0,20" TextWrapping="Wrap" />
+
+        <TextBlock Text="ペアリング" FontWeight="SemiBold" />
+        <StackPanel x:Name="CodePanel" Margin="0,6,0,0">
+            <TextBlock Text="Macのアプリに次のコードを入力してください(5分間有効)" TextWrapping="Wrap" />
+            <TextBlock x:Name="CodeText" FontFamily="Consolas" FontSize="34" Margin="0,6" />
+        </StackPanel>
+        <Button x:Name="PairButton" HorizontalAlignment="Left" Padding="12,5" Margin="0,6,0,20" Click="TogglePairing" />
+
+        <TextBlock Text="登録済みのMac" FontWeight="SemiBold" />
+        <TextBlock x:Name="EmptyText" Text="まだありません" Foreground="#555" Margin="0,6,0,0" />
+        <ItemsControl x:Name="ClientList">
+            <ItemsControl.ItemTemplate>
+                <DataTemplate>
+                    <DockPanel Margin="0,6,0,0">
+                        <Button DockPanel.Dock="Right" Content="登録解除" Padding="10,3" Tag="{Binding Id}" Click="RemoveClient" />
+                        <TextBlock Text="{Binding Name}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                    </DockPanel>
+                </DataTemplate>
+            </ItemsControl.ItemTemplate>
+        </ItemsControl>
+
+        <CheckBox x:Name="StartupCheck" Content="Windowsの起動時に自動で開始する" Margin="0,20,0,0" Click="ToggleStartup" />
+        <TextBlock Text="ウィンドウを閉じてもタスクトレイで動作し続けます。" Foreground="#555" Margin="0,10,0,0" TextWrapping="Wrap" />
+    </StackPanel>
+</Window>

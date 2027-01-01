@@ -1,0 +1,277 @@
+using System.Net;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
+using System.Text.Json;
+
+namespace Windens.Core;
+
+public sealed record ServerIdentity(string Id, string Name, X509Certificate2 Certificate)
+{
+    public static byte[] CreatePfx()
+    {
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var request = new CertificateRequest("CN=Windens", key, HashAlgorithmName.SHA256);
+        using var cert = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddYears(20));
+        return cert.Export(X509ContentType.Pfx);
+    }
+}
+
+/// <summary>Mac からの接続を受け付け、認証できた 1 台の入力だけを再生する。</summary>
+public sealed class WindensServer(ServerIdentity identity, PairingManager pairing, IInputSink sink,
+    Func<IReadOnlyList<MonitorInfo>> monitors, int port = Wire.DefaultPort) : IDisposable
+{
+    private static readonly TimeSpan HandshakeTimeout = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan IdleTimeout = TimeSpan.FromSeconds(5);
+
+    private readonly CancellationTokenSource _stop = new();
+    private readonly SemaphoreSlim _handshakes = new(8);
+    private readonly SemaphoreSlim _activation = new(1);
+    private readonly byte[] _certHash = SHA256.HashData(identity.Certificate.RawData);
+    private volatile Session? _active;
+    private TcpListener? _listener;
+    private UdpClient? _discovery;
+
+    /// <summary>接続中の Mac の名前。未接続なら null。</summary>
+    public string? ConnectedClient => _active?.Name;
+    public int Port { get; private set; } = port;
+    public event Action? StatusChanged;
+    public event Action<string>? Log;
+
+    public void Start()
+    {
+        _listener = new TcpListener(IPAddress.Any, Port);
+        _listener.Start();
+        Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+        pairing.ClientRemoved += OnClientRemoved;
+        _ = AcceptLoopAsync(_listener);
+        try
+        {
+            _discovery = new UdpClient(new IPEndPoint(IPAddress.Any, Port));
+            _ = DiscoveryLoopAsync(_discovery);
+        }
+        catch (SocketException e)
+        {
+            Log?.Invoke($"自動検出を開始できません: {e.Message}");
+        }
+    }
+
+    public async Task SendMonitorsAsync()
+    {
+        if (_active is not { } session) return;
+        try { await session.SendAsync(MonitorsMessage(), _stop.Token).ConfigureAwait(false); }
+        catch (Exception e) when (IsConnectionError(e)) { }
+    }
+
+    public void Dispose()
+    {
+        pairing.ClientRemoved -= OnClientRemoved;
+        _stop.Cancel();
+        _listener?.Dispose();
+        _discovery?.Dispose();
+        // 終了時にキーが押されたまま残らないよう、後始末を待つ
+        _active?.Finished.Task.Wait(TimeSpan.FromSeconds(1));
+    }
+
+    private void OnClientRemoved(string id)
+    {
+        if (_active is { } session && session.ClientId == id) session.Cancel();
+    }
+
+    private async Task AcceptLoopAsync(TcpListener listener)
+    {
+        while (!_stop.IsCancellationRequested)
+        {
+            try
+            {
+                var client = await listener.AcceptTcpClientAsync(_stop.Token).ConfigureAwait(false);
+                if (_handshakes.Wait(0)) _ = Task.Run(() => HandleAsync(client));
+                else client.Dispose();
+            }
+            catch (Exception e) when (e is OperationCanceledException or ObjectDisposedException) { return; }
+            catch (SocketException e) { Log?.Invoke(e.Message); }
+        }
+    }
+
+    private async Task HandleAsync(TcpClient client)
+    {
+        var handshaking = true;
+        using var _ = client;
+        try
+        {
+            client.NoDelay = true;
+            await using var tls = new SslStream(client.GetStream());
+            Session session;
+            using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token))
+            {
+                timeout.CancelAfter(HandshakeTimeout);
+                await tls.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+                {
+                    ServerCertificate = identity.Certificate,
+                    EnabledSslProtocols = OperatingSystem.IsMacOS() ? SslProtocols.Tls12 : SslProtocols.Tls12 | SslProtocols.Tls13,
+                }, timeout.Token).ConfigureAwait(false);
+                if (await AuthenticateAsync(tls, timeout.Token).ConfigureAwait(false) is not { } authenticated) return;
+                session = authenticated;
+            }
+            _handshakes.Release();
+            handshaking = false;
+            await RunSessionAsync(session).ConfigureAwait(false);
+        }
+        catch (Exception e) when (IsConnectionError(e))
+        {
+            Log?.Invoke($"接続終了: {e.Message}");
+        }
+        catch (Exception e)
+        {
+            Log?.Invoke($"予期しないエラー: {e}");
+        }
+        finally
+        {
+            if (handshaking) _handshakes.Release();
+        }
+    }
+
+    private async Task<Session?> AuthenticateAsync(SslStream tls, CancellationToken ct)
+    {
+        var serverNonce = RandomNumberGenerator.GetBytes(32);
+        await tls.WriteAsync(Wire.Encode(new ControlMessage
+        {
+            T = "hello", Version = Wire.Version, Id = identity.Id, Name = identity.Name, Nonce = serverNonce,
+        }), ct).ConfigureAwait(false);
+
+        var auth = Wire.ParseControl(await Wire.ReadFrameAsync(tls, ct).ConfigureAwait(false));
+        if (auth is not { T: "auth", Id: { Length: > 0 and <= 64 } id, Nonce: { Length: 32 } clientNonce, Proof: { } proof })
+            throw new InvalidDataException("malformed auth");
+        var name = auth.Name is { Length: > 0 and <= 128 } given ? given : "Mac";
+
+        async Task<Session?> Reject(string error)
+        {
+            await tls.WriteAsync(Wire.Encode(new ControlMessage { T = "error", Error = error }), ct).ConfigureAwait(false);
+            Log?.Invoke($"認証を拒否しました ({error})");
+            return null;
+        }
+
+        if (auth.Version != Wire.Version) return await Reject("version").ConfigureAwait(false);
+
+        byte[] key;
+        byte[]? issued = null;
+        if (auth.Mode == "pair")
+        {
+            if (pairing.CurrentCode is not { } code) return await Reject("pairing-closed").ConfigureAwait(false);
+            key = Wire.PairingKey(code, serverNonce, clientNonce);
+            if (!Verify(key))
+            {
+                pairing.ReportFailure();
+                return await Reject("bad-code").ConfigureAwait(false);
+            }
+            issued = pairing.Complete(code, id, name);
+            if (issued is null) return await Reject("pairing-closed").ConfigureAwait(false);
+        }
+        else
+        {
+            if (pairing.KeyFor(id) is not { } known) return await Reject("unknown-client").ConfigureAwait(false);
+            key = known;
+            if (!Verify(key)) return await Reject("unknown-client").ConfigureAwait(false);
+        }
+
+        await tls.WriteAsync(Wire.Encode(new ControlMessage
+        {
+            T = "ok", Proof = Wire.Proof(key, "server", _certHash, serverNonce, clientNonce), Key = issued,
+        }), ct).ConfigureAwait(false);
+        return new Session(tls, id, name, _stop.Token);
+
+        bool Verify(byte[] k) => CryptographicOperations.FixedTimeEquals(
+            proof, Wire.Proof(k, "client", _certHash, serverNonce, clientNonce));
+    }
+
+    private async Task RunSessionAsync(Session session)
+    {
+        // 新しい接続を優先する。前の接続がキーを離し終えるのを待ってから交代する
+        await _activation.WaitAsync(_stop.Token).ConfigureAwait(false);
+        try
+        {
+            if (_active is { } previous)
+            {
+                previous.Cancel();
+                await previous.Finished.Task.ConfigureAwait(false);
+            }
+            _active = session;
+        }
+        finally { _activation.Release(); }
+
+        var dispatcher = new InputDispatcher(sink);
+        try
+        {
+            // 認証後、有効になるまでの間に登録解除された場合
+            if (pairing.KeyFor(session.ClientId) is null) return;
+            StatusChanged?.Invoke();
+            await session.SendAsync(MonitorsMessage(), session.Token).ConfigureAwait(false);
+            while (true)
+            {
+                using var idle = CancellationTokenSource.CreateLinkedTokenSource(session.Token);
+                idle.CancelAfter(IdleTimeout);
+                var frame = await Wire.ReadFrameAsync(session.Stream, idle.Token).ConfigureAwait(false);
+                if (frame.Type == FrameType.Ping)
+                    await session.SendAsync(Wire.Encode(FrameType.Pong, []), session.Token).ConfigureAwait(false);
+                else
+                    dispatcher.Handle(frame);
+            }
+        }
+        finally
+        {
+            try { dispatcher.Release(); }
+            finally
+            {
+                Interlocked.CompareExchange(ref _active, null, session);
+                session.Finished.TrySetResult();
+                StatusChanged?.Invoke();
+            }
+        }
+    }
+
+    private async Task DiscoveryLoopAsync(UdpClient udp)
+    {
+        var reply = JsonSerializer.SerializeToUtf8Bytes(new { id = identity.Id, name = identity.Name, port = Port }, Wire.Json);
+        while (!_stop.IsCancellationRequested)
+        {
+            try
+            {
+                var request = await udp.ReceiveAsync(_stop.Token).ConfigureAwait(false);
+                if (Encoding.ASCII.GetString(request.Buffer) == Wire.DiscoveryProbe)
+                    await udp.SendAsync(reply, request.RemoteEndPoint, _stop.Token).ConfigureAwait(false);
+            }
+            catch (Exception e) when (e is OperationCanceledException or ObjectDisposedException) { return; }
+            catch (SocketException) { } // 返信先が既に閉じている場合など
+        }
+    }
+
+    private byte[] MonitorsMessage() => Wire.Encode(new ControlMessage { T = "monitors", Monitors = monitors() });
+
+    private static bool IsConnectionError(Exception e) =>
+        e is IOException or SocketException or OperationCanceledException or ObjectDisposedException
+            or AuthenticationException or JsonException or InvalidDataException;
+
+    private sealed class Session(SslStream stream, string clientId, string name, CancellationToken stop)
+    {
+        private readonly CancellationTokenSource _cts = CancellationTokenSource.CreateLinkedTokenSource(stop);
+        private readonly SemaphoreSlim _write = new(1);
+
+        public SslStream Stream => stream;
+        public string ClientId => clientId;
+        public string Name => name;
+        public CancellationToken Token => _cts.Token;
+        public TaskCompletionSource Finished { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public void Cancel() => _cts.Cancel();
+
+        public async Task SendAsync(byte[] data, CancellationToken ct)
+        {
+            await _write.WaitAsync(ct).ConfigureAwait(false);
+            try { await stream.WriteAsync(data, ct).ConfigureAwait(false); }
+            finally { _write.Release(); }
+        }
+    }
+}

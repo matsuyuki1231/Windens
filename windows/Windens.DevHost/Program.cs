@@ -1,0 +1,36 @@
+// 受信した入力を標準出力に書くだけの開発用ホスト。入力は再生しないので、Mac 上でも通信を確認できる。
+using System.Security.Cryptography.X509Certificates;
+using Windens.Core;
+
+var port = args.Length > 0 ? int.Parse(args[0]) : Wire.DefaultPort;
+var cert = X509CertificateLoader.LoadPkcs12(ServerIdentity.CreatePfx(), null);
+var pairing = new PairingManager(new MemoryStore());
+MonitorInfo[] monitors =
+[
+    new("1", "DISPLAY1", 0, 0, 1920, 1080, 1, true),
+    new("2", "DISPLAY2", 1920, 0, 2560, 1440, 1.25, false),
+];
+using var server = new WindensServer(new ServerIdentity("dev-host", "DevHost", cert), pairing, new ConsoleSink(), () => monitors, port);
+server.Log += m => Say($"log {m}");
+server.Start();
+Say($"port {server.Port}");
+Say($"code {pairing.OpenPairing()}");
+await Task.Delay(Timeout.Infinite);
+
+static void Say(string line) { Console.WriteLine(line); Console.Out.Flush(); }
+
+sealed class MemoryStore : IPairingStore
+{
+    public IReadOnlyList<PairedClient> Load() => [];
+    public void Save(IReadOnlyList<PairedClient> clients) { }
+}
+
+sealed class ConsoleSink : IInputSink
+{
+    public void Enter() => Console.WriteLine("enter");
+    public void Leave() => Console.WriteLine("leave");
+    public void MoveTo(int x, int y) => Console.WriteLine($"move {x} {y}");
+    public void Button(int button, bool down) => Console.WriteLine($"button {button} {down}");
+    public void Wheel(int dx, int dy) => Console.WriteLine($"wheel {dx} {dy}");
+    public void Key(KeyCode key, bool down) => Console.WriteLine($"key {key.Code:x} ext={key.Extended} vk={key.IsVirtualKey} {down}");
+}

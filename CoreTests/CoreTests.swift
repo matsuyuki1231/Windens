@@ -1,0 +1,142 @@
+import CoreGraphics
+import Foundation
+import Testing
+@testable import WindensCore
+
+private func monitor(_ id: String, _ x: Int, _ y: Int, _ w: Int, _ h: Int, primary: Bool = false) -> WinMonitor {
+    WinMonitor(id: id, name: id, x: x, y: y, width: w, height: h, scale: 1, primary: primary)
+}
+
+private let mac = CGRect(x: 0, y: 0, width: 1512, height: 982)
+private let two = [monitor("1", 0, 0, 1920, 1080, primary: true), monitor("2", 1920, 0, 2560, 1440)]
+
+private func above(_ monitors: [WinMonitor] = [monitor("1", 0, 0, 1920, 1080, primary: true)]) -> DisplayLayout {
+    DisplayLayout(macScreens: [mac], monitors: monitors, origin: .zero, scale: 1).placed(.above)
+}
+
+@Suite struct LayoutTests {
+    @Test func placesPrimaryDirectlyAbove() {
+        let rect = above().macRect(of: above().monitors[0])
+        #expect(rect.maxY == 0)
+        #expect(rect.midX == mac.midX)
+    }
+
+    @Test func snapRemovesOverlapAndGaps() {
+        for origin in [CGPoint(x: 300, y: 200), CGPoint(x: -9000, y: 50), CGPoint(x: 5000, y: 5000), CGPoint(x: 100, y: -3000)] {
+            let layout = DisplayLayout(macScreens: [mac], monitors: two, origin: origin, scale: 0.5).snapped()
+            let rects = layout.monitors.map(layout.macRect)
+            #expect(rects.allSatisfy { let i = $0.intersection(mac); return i.isNull || i.width < 0.1 || i.height < 0.1 })
+            #expect(rects.contains { $0.insetBy(dx: -1, dy: -1).intersects(mac) })
+        }
+    }
+
+    @Test func pixelConversionRoundTripsWithNegativeCoordinates() {
+        let layout = above([monitor("1", 0, 0, 1920, 1080, primary: true), monitor("2", -2560, -200, 2560, 1440)])
+        let p = CGPoint(x: -1234, y: 77)
+        let back = layout.pixel(fromMac: layout.macPoint(fromPixel: p))
+        #expect(abs(back.x - p.x) < 0.001 && abs(back.y - p.y) < 0.001)
+    }
+}
+
+@Suite struct PointerEngineTests {
+    private func entered(_ layout: DisplayLayout) -> PointerEngine {
+        var e = PointerEngine()
+        e.layout = layout
+        e.pushThreshold = 0
+        _ = e.localMove(at: CGPoint(x: 700, y: 0), delta: CGVector(dx: 0, dy: -1), buttonsDown: false, time: 0)
+        #expect(e.isRemote)
+        return e
+    }
+
+    @Test func crossesOnlyAfterPushingPastThreshold() {
+        var e = PointerEngine()
+        e.layout = above()
+        let top = CGPoint(x: 756, y: 0), up = CGVector(dx: 0, dy: -15)
+        #expect(e.localMove(at: top, delta: up, buttonsDown: false, time: 0) == .none)
+        #expect(e.localMove(at: top, delta: up, buttonsDown: false, time: 0.1) == .none)
+        #expect(e.localMove(at: top, delta: up, buttonsDown: false, time: 0.2) == .enter(CGPoint(x: 960, y: 1078)))
+    }
+
+    @Test func pauseRestartsThePush() {
+        var e = PointerEngine()
+        e.layout = above()
+        let top = CGPoint(x: 756, y: 0), up = CGVector(dx: 0, dy: -30)
+        #expect(e.localMove(at: top, delta: up, buttonsDown: false, time: 0) == .none)
+        #expect(e.localMove(at: top, delta: up, buttonsDown: false, time: 1) == .none)
+    }
+
+    @Test func draggingAndOtherEdgesDoNotCross() {
+        var e = PointerEngine()
+        e.layout = above()
+        #expect(e.localMove(at: CGPoint(x: 756, y: 0), delta: CGVector(dx: 0, dy: -99), buttonsDown: true, time: 0) == .none)
+        #expect(e.localMove(at: CGPoint(x: 0, y: 500), delta: CGVector(dx: -99, dy: 0), buttonsDown: false, time: 0) == .none)
+        #expect(e.localMove(at: CGPoint(x: 756, y: 500), delta: CGVector(dx: 0, dy: -99), buttonsDown: false, time: 0) == .none)
+    }
+
+    @Test func returnsToMacFromSharedEdge() {
+        var e = entered(above())
+        guard case .leave(let p) = e.remoteMove(delta: CGVector(dx: 0, dy: 50), buttonsDown: false, time: 1) else {
+            Issue.record("did not leave"); return
+        }
+        #expect(abs(p.x - 700) <= 1 && mac.contains(p) && p.y < 4)
+        #expect(!e.isRemote)
+    }
+
+    @Test func doesNotReturnWhereMacIsNotAdjacentOrWhileDragging() {
+        var e = entered(above())
+        #expect(e.remoteMove(delta: CGVector(dx: 0, dy: 50), buttonsDown: true, time: 1) == .move(CGPoint(x: 904, y: 1079)))
+        _ = e.remoteMove(delta: CGVector(dx: -5000, dy: 0), buttonsDown: false, time: 2) // Mac の左端より外側へ
+        #expect(e.remoteMove(delta: CGVector(dx: 0, dy: 50), buttonsDown: false, time: 3) == .move(CGPoint(x: 0, y: 1079)))
+    }
+
+    @Test func movesBetweenWindowsMonitorsEvenWhenFast() {
+        var e = entered(above(two))
+        #expect(e.remoteMove(delta: CGVector(dx: 2000, dy: -500), buttonsDown: false, time: 1) == .move(CGPoint(x: 2904, y: 578)))
+        #expect(e.remoteMove(delta: CGVector(dx: 0, dy: 5000), buttonsDown: false, time: 2) == .move(CGPoint(x: 2904, y: 1439)))
+    }
+
+    @Test func speedAndScaleAffectDistance() {
+        var layout = above()
+        layout.scale = 0.5
+        var e = entered(layout.placed(.above))
+        let start = e.remotePosition!
+        e.speed = 2
+        _ = e.remoteMove(delta: CGVector(dx: 0, dy: -10), buttonsDown: false, time: 1)
+        #expect(abs(start.y - e.remotePosition!.y - 40) < 0.001)
+    }
+
+    @Test func disappearingMonitorMovesCursorToRemainingOne() {
+        var e = entered(above(two))
+        _ = e.remoteMove(delta: CGVector(dx: 2000, dy: 0), buttonsDown: false, time: 1)
+        e.layout = above()
+        #expect(e.remotePosition!.x == 1919)
+    }
+}
+
+@Suite struct WireTests {
+    @Test func decodesSplitAndUnknownFrames() throws {
+        var d = FrameDecoder()
+        let bytes = Data([0, 0, 0, 1, 0x7F, 9]) + RemoteInput.button(0, down: true).frame
+        for b in bytes.dropLast() { d.append(Data([b])) }
+        #expect(try d.next() == nil)
+        d.append(bytes.suffix(1))
+        let frame = try #require(try d.next())
+        #expect(frame.type == .mouseButton && frame.payload == Data([0, 1]))
+    }
+
+    @Test func rejectsHugeFrames() {
+        var d = FrameDecoder()
+        d.append(Data([0xFF, 0xFF, 0xFF, 0xFF, 1]))
+        #expect(throws: FrameDecoder.TooLarge.self) { _ = try d.next() }
+    }
+
+    @Test func mapsKeys() {
+        var map = KeyMap()
+        #expect(map.winKey(for: 0x08) == .scan(0x2E)) // C
+        #expect(map.winKey(for: 0x37) == .scan(0x1D)) // ⌘ → Ctrl
+        #expect(map.winKey(for: 0x66) == .virtual(0x1A))
+        #expect(map.winKey(for: 0x5C) == .virtual(0x69)) // テンキー 9
+        map.command = .windows
+        #expect(map.winKey(for: 0x36) == .extended(0x5C))
+    }
+}

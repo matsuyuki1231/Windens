@@ -1,0 +1,196 @@
+import CryptoKit
+import Foundation
+import Network
+import Security
+
+/// Windows との 1 本の接続。TLS の上で相互認証し、入力を送る。コールバックは内部キューから呼ばれる。
+nonisolated final class PeerConnection: @unchecked Sendable {
+    enum Credential: Sendable {
+        case code(String)
+        case key(Data, serverID: String)
+    }
+
+    enum Failure: Error, Equatable, Sendable {
+        case unreachable
+        case timedOut
+        case lost
+        case badCode
+        case pairingClosed
+        case notPaired
+        case incompatible
+        case untrusted
+    }
+
+    enum Event: Sendable {
+        /// 認証が済んだ。ペアリング時だけ、次回から使う鍵が付く。
+        case ready(serverID: String, name: String, newKey: Data?)
+        case monitors([WinMonitor])
+        case closed(Failure)
+    }
+
+    private let queue = DispatchQueue(label: "windens.peer", qos: .userInteractive)
+    private let credential: Credential
+    private let clientID: String
+    private let clientName: String
+    private let onEvent: @Sendable (Event) -> Void
+    private var connection: NWConnection!
+
+    // 以下は queue 上でのみ触る
+    private var decoder = FrameDecoder()
+    private var certHash: Data?
+    private var server: (id: String, name: String, nonce: Data)?
+    private var clientNonce = Wire.randomNonce()
+    private var key: Data?
+    private var isReady = false
+    private var isClosed = false
+    private var lastReceived = DispatchTime.now()
+    private var timer: DispatchSourceTimer?
+
+    init(host: String, port: UInt16, credential: Credential, clientID: String, clientName: String,
+         onEvent: @escaping @Sendable (Event) -> Void) {
+        self.credential = credential
+        self.clientID = clientID
+        self.clientName = clientName
+        self.onEvent = onEvent
+
+        let tls = NWProtocolTLS.Options()
+        sec_protocol_options_set_min_tls_protocol_version(tls.securityProtocolOptions, .TLSv12)
+        // 自己署名なので証明書自体は検証せず、ハッシュを後の相互認証に混ぜて相手を確かめる
+        sec_protocol_options_set_verify_block(tls.securityProtocolOptions, { [weak self] _, trust, complete in
+            let chain = SecTrustCopyCertificateChain(sec_trust_copy_ref(trust).takeRetainedValue()) as? [SecCertificate]
+            guard let self, let leaf = chain?.first else { return complete(false) }
+            self.certHash = Data(SHA256.hash(data: SecCertificateCopyData(leaf) as Data))
+            complete(true)
+        }, queue)
+        let tcp = NWProtocolTCP.Options()
+        tcp.noDelay = true
+        tcp.connectionTimeout = 5
+        let parameters = NWParameters(tls: tls, tcp: tcp)
+        parameters.preferNoProxies = true
+        parameters.serviceClass = .interactiveVideo
+        connection = NWConnection(host: NWEndpoint.Host(host), port: NWEndpoint.Port(rawValue: port) ?? 1, using: parameters)
+    }
+
+    func start() {
+        connection.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .ready: self?.receive()
+            case .failed, .waiting: self?.close(.unreachable)
+            default: break
+            }
+        }
+        connection.start(queue: queue)
+        queue.async { [self] in
+            guard !isClosed else { return }
+            lastReceived = .now()
+            let timer = DispatchSource.makeTimerSource(queue: queue)
+            timer.schedule(deadline: .now() + 1, repeating: 1)
+            timer.setEventHandler { [weak self] in self?.tick() }
+            timer.resume()
+            self.timer = timer
+        }
+    }
+
+    func send(_ input: RemoteInput) {
+        queue.async { [self] in
+            if isReady { sendFrame(input.frame) }
+        }
+    }
+
+    /// 通知なしで切断する。
+    func cancel() {
+        queue.async { [self] in
+            guard !isClosed else { return }
+            shutDown()
+        }
+    }
+
+    private func tick() {
+        let silence = Double(DispatchTime.now().uptimeNanoseconds - lastReceived.uptimeNanoseconds) / 1e9
+        if silence > (isReady ? 4 : 10) { return close(.timedOut) }
+        if isReady { sendFrame(Wire.frame(.ping)) }
+    }
+
+    private func sendFrame(_ data: Data) {
+        connection.send(content: data, completion: .contentProcessed { [weak self] error in
+            if error != nil { self?.close(.lost) }
+        })
+    }
+
+    private func receive() {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] data, _, finished, error in
+            guard let self, !self.isClosed else { return }
+            if let data, !data.isEmpty {
+                self.lastReceived = .now()
+                self.decoder.append(data)
+                do {
+                    while !self.isClosed, let frame = try self.decoder.next() { try self.handle(frame) }
+                } catch {
+                    return self.close(.incompatible)
+                }
+            }
+            if finished || error != nil { return self.close(.lost) }
+            self.receive()
+        }
+    }
+
+    private func handle(_ frame: (type: FrameType, payload: Data)) throws {
+        guard frame.type == .json else { return }
+        let message = try JSONDecoder().decode(ControlMessage.self, from: frame.payload)
+        switch message.t {
+        case "hello" where server == nil:
+            guard message.version == Wire.version, let id = message.id, let nonce = message.nonce, nonce.count == 32,
+                  let certHash else { return close(.incompatible) }
+            server = (id, message.name ?? id, nonce)
+            let key: Data, mode: String
+            switch credential {
+            case .code(let code):
+                key = Wire.pairingKey(code: code, serverNonce: nonce, clientNonce: clientNonce)
+                mode = "pair"
+            case .key(let saved, let serverID):
+                guard serverID == id else { return close(.notPaired) }
+                key = saved
+                mode = "paired"
+            }
+            self.key = key
+            sendFrame(try Wire.frame(ControlMessage(
+                t: "auth", version: Wire.version, id: clientID, name: clientName, nonce: clientNonce, mode: mode,
+                proof: Wire.proof(key: key, role: "client", certHash: certHash, serverNonce: nonce, clientNonce: clientNonce))))
+        case "ok" where !isReady:
+            guard let server, let key, let certHash, let proof = message.proof,
+                  Wire.verify(proof, key: key, role: "server", certHash: certHash, serverNonce: server.nonce, clientNonce: clientNonce)
+            else { return close(.untrusted) }
+            if case .code = credential, message.key?.count != 32 { return close(.incompatible) }
+            isReady = true
+            onEvent(.ready(serverID: server.id, name: server.name, newKey: message.key))
+        case "error":
+            let failure: Failure = switch message.error {
+            case "bad-code": .badCode
+            case "pairing-closed": .pairingClosed
+            case "unknown-client": .notPaired
+            default: .incompatible
+            }
+            close(failure)
+        case "monitors" where isReady:
+            let valid = (message.monitors ?? []).filter { $0.width > 0 && $0.height > 0 }
+            onEvent(.monitors(valid))
+        default:
+            break
+        }
+    }
+
+    private func close(_ failure: Failure) {
+        guard !isClosed else { return }
+        shutDown()
+        onEvent(.closed(failure))
+    }
+
+    private func shutDown() {
+        isClosed = true
+        isReady = false
+        timer?.cancel()
+        timer = nil
+        connection.stateUpdateHandler = nil
+        connection.cancel()
+    }
+}
