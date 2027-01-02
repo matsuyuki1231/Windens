@@ -23,7 +23,9 @@ internal static class MonitorSwitch
             if (MonitorDevice.IsTemporary && !MonitorDevice.IsDisabled && service.Status == ServiceControllerStatus.Running) return true;
             service.WaitForStatus(ServiceControllerStatus.Stopped, Timeout); // 直前の切り替えが終わるまで待つ
             service.Start([Installation.EnableMonitor, session]);
+            // Start は状態を読み直さないので、Refresh しないと起動前の「停止」が見え、有効になる前に失敗とみなしてしまう
             var clock = Stopwatch.StartNew();
+            service.Refresh();
             while (service.Status == ServiceControllerStatus.StartPending && clock.Elapsed < Timeout)
             {
                 Thread.Sleep(100);

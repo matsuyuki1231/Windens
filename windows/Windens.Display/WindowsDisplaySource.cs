@@ -12,6 +12,8 @@ public sealed class WindowsDisplaySource : IDisplaySource
     private readonly Lock _lock = new();
     private Saved _saved;
     private volatile DisplayRequest? _lastRequest;
+    /// <summary>有効にした直後は、Windows がモニターの並びを決め終えるまで失敗することがあるので、この時刻まではやり直す。</summary>
+    private DateTime _settlesAt;
 
     public WindowsDisplaySource(string settingsPath)
     {
@@ -50,9 +52,21 @@ public sealed class WindowsDisplaySource : IDisplaySource
         Changed?.Invoke();
         (int, int)? position;
         lock (_lock) position = _saved is { X: { } x, Y: { } y } ? (x, y) : null;
-        var enabled = VirtualMonitor.Enable(KeepAttached);
-        if (enabled) VirtualMonitor.WaitForMode(request.Width, request.Height);
-        VirtualMonitor.Attach(request.Width, request.Height, position, restore: enabled);
+        if (VirtualMonitor.Enable(KeepAttached))
+        {
+            VirtualMonitor.WaitForMode(request.Width, request.Height);
+            _settlesAt = DateTime.UtcNow.AddSeconds(10);
+        }
+        while (true)
+        {
+            var settling = DateTime.UtcNow < _settlesAt;
+            try
+            {
+                VirtualMonitor.Attach(request.Width, request.Height, position, restore: settling);
+                break;
+            }
+            catch (DisplayException) when (settling) { Thread.Sleep(300); }
+        }
         if (VirtualMonitor.Name is not { } name) throw new DisplayException(DisplayException.NoDriver);
         return new DesktopStream(name, request.Megabits);
     }
