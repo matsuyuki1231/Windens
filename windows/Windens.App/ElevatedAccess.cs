@@ -5,7 +5,9 @@ using System.IO.Pipes;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Threading.Channels;
+using Windens.Audio;
 using Windens.Core;
+using Windens.Display;
 using Windens.Input;
 
 namespace Windens.App;
@@ -25,6 +27,8 @@ internal sealed class ElevatedAccess(ElevatedRouter router) : IDisposable
 
     /// <summary>サービスを同梱していない開発用ビルドでは false。</summary>
     public static bool CanInstall => typeof(ElevatedAccess).Assembly.GetManifestResourceInfo(ResourceName) is not null;
+
+    internal static Stream OpenService() => typeof(ElevatedAccess).Assembly.GetManifestResourceStream(ResourceName)!;
 
     public ElevatedState State =>
         !Installation.IsServiceInstalled ? ElevatedState.Disabled
@@ -55,7 +59,7 @@ internal sealed class ElevatedAccess(ElevatedRouter router) : IDisposable
         {
             // 管理者としてコピーし終えるまでに差し替えられないよう、どちらも開いたままにする
             await using var service = await StageAsync(
-                typeof(ElevatedAccess).Assembly.GetManifestResourceStream(ResourceName)!, Path.Combine(folder, ResourceName));
+                OpenService(), Path.Combine(folder, ResourceName));
             var files = new List<(string, string)> { (service.Name, Path.GetFileName(Installation.ServicePath)) };
             if (RunsFromInstallation) return await RunElevatedAsync(Script.Install([.. files]));
 
@@ -77,10 +81,73 @@ internal sealed class ElevatedAccess(ElevatedRouter router) : IDisposable
 
     public static Task<(bool Done, string? Error)> UninstallAsync() => RunElevatedAsync(Script.Uninstall());
 
-    private static InstallScript Script => new(Environment.SystemDirectory, Installation.Folder, Installation.ServiceName);
+    /// <summary>仮想モニターのドライバに、Mac の画面に合う解像度を加える。</summary>
+    public static async Task<(bool Done, string? Error)> AddResolutionAsync(int width, int height)
+    {
+        var folder = Directory.CreateTempSubdirectory("Windens-").FullName;
+        try
+        {
+            var path = VirtualMonitor.SettingsPath;
+            if (MonitorDevice.InstanceId is not { } device) return (false, "仮想モニターのドライバが見つかりませんでした。");
+            // 既に書かれていても、ドライバがまだ読み込んでいないことがあるので、読み込み直しは必ず行う
+            var current = await File.ReadAllBytesAsync(path);
+            var content = DriverSettings.AddResolution(current, width, height) ?? current;
+            await using var file = await StageAsync(new MemoryStream(content), Path.Combine(folder, "settings.xml"));
+            return await RunElevatedAsync(Script.UpdateDriver(file.Name, path, MonitorDevice.IsDisabled ? null : device));
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or System.Xml.XmlException)
+        {
+            return (false, $"ドライバの設定を変更できませんでした。{e.Message}");
+        }
+        finally
+        {
+            try { Directory.Delete(folder, true); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        }
+    }
+
+    /// <summary>使わない間は、仮想モニターが Windows の設定に出ないようにする。</summary>
+    public static async Task<(bool Done, string? Error)> InstallMonitorSwitchAsync()
+    {
+        var folder = Directory.CreateTempSubdirectory("Windens-").FullName;
+        try
+        {
+            await using var setup = await StageAsync(OpenService(), Path.Combine(folder, Path.GetFileName(Installation.MonitorSwitchPath)));
+            return await RunElevatedAsync(Script.InstallMonitorSwitch(Installation.MonitorSwitchName, (setup.Name, Installation.MonitorSwitchPath)));
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { return (false, e.Message); }
+        finally
+        {
+            try { Directory.Delete(folder, true); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        }
+    }
+
+    /// <summary>サウンド設定に出る名前を Windens に変える。</summary>
+    public static async Task<(bool Done, string? Error)> NameAudioDeviceAsync(string deviceId)
+    {
+        const string manual = "名前を変えられませんでした。Windowsの「設定 > システム > サウンド」で機器を開くと、名前を変更できます。このままの名前でも使えます。";
+        if (!CanInstall) return (false, manual);
+        var folder = Directory.CreateTempSubdirectory("Windens-").FullName;
+        try
+        {
+            await using var setup = await StageAsync(OpenService(), Path.Combine(folder, Path.GetFileName(Installation.DriverSetupPath)));
+            var (done, error) = await RunElevatedAsync(Script.NameAudioDevice(
+                Installation.DriverSetupName, (setup.Name, Installation.DriverSetupPath), deviceId));
+            return (done, error is null ? null : manual);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { return (false, manual); }
+        finally
+        {
+            try { Directory.Delete(folder, true); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        }
+    }
+
+    internal static InstallScript Script => new(Environment.SystemDirectory, Installation.Folder, Installation.ServiceName);
 
     /// <summary>path に写し、書き換えも削除もできない状態で開いて、中身が同じことを確かめてから返す。</summary>
-    private static async Task<FileStream> StageAsync(Stream source, string path)
+    internal static async Task<FileStream> StageAsync(Stream source, string path)
     {
         await using var _ = source;
         await using (var output = File.Create(path)) await source.CopyToAsync(output);
@@ -92,7 +159,7 @@ internal sealed class ElevatedAccess(ElevatedRouter router) : IDisposable
         throw new IOException("ファイルを準備できませんでした。");
     }
 
-    private static async Task<(bool, string?)> RunElevatedAsync(string arguments)
+    internal static async Task<(bool Done, string? Error)> RunElevatedAsync(string arguments)
     {
         try
         {
@@ -107,6 +174,9 @@ internal sealed class ElevatedAccess(ElevatedRouter router) : IDisposable
                 0 => (true, null),
                 InstallScript.CopyFailed => (false, "ファイルをコピーできませんでした。ほかのユーザーがWindensを使用中でないか確認してください。"),
                 InstallScript.ServiceFailed => (false, "サービスを変更できませんでした。Windowsを再起動してからもう一度お試しください。"),
+                InstallScript.DriverFailed => (false, "ドライバを読み込み直せませんでした。Windowsを再起動すると反映されます。"),
+                InstallScript.PublisherRejected => (false, "ドライバを入れませんでした。発行元の確認画面が出たら「インストール」を選んでください。"),
+                InstallScript.DeviceFailed => (false, $"仮想モニターを作成できませんでした。記録は {Path.Combine(Installation.Folder, "service.log")} にあります。"),
                 var code => (false, $"失敗しました ({code})。"),
             };
         }

@@ -23,11 +23,17 @@ public enum FrameType : byte
     FileList = 0x31,
     FileRead = 0x32,
     FileData = 0x33,
+    MediaStart = 0x40,
+    MediaData = 0x41,
+    CursorMove = 0x42,
+    MediaAck = 0x43,
+    AudioData = 0x50,
 }
 
 public readonly record struct Frame(FrameType Type, byte[] Payload);
 
-public sealed record MonitorInfo(string Id, string Name, int X, int Y, int Width, int Height, double Scale, bool Primary);
+public sealed record MonitorInfo(string Id, string Name, int X, int Y, int Width, int Height, double Scale, bool Primary,
+    bool Virtual = false);
 
 /// <summary>JSON の制御メッセージ。種類ごとに使う項目だけを埋める。</summary>
 public sealed record ControlMessage
@@ -43,6 +49,11 @@ public sealed record ControlMessage
     public string? Error { get; init; }
     public bool? Enabled { get; init; }
     public IReadOnlyList<MonitorInfo>? Monitors { get; init; }
+    public IReadOnlyList<string>? Features { get; init; }
+    public string? Channel { get; init; }
+    public int? Width { get; init; }
+    public int? Height { get; init; }
+    public int? Megabits { get; init; }
 }
 
 public static class Wire

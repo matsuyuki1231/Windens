@@ -18,6 +18,8 @@
   <ItemGroup>
     <ProjectReference Include="../Windens.Core/Windens.Core.csproj" />
     <ProjectReference Include="../Windens.Input/Windens.Input.csproj" />
+    <ProjectReference Include="../Windens.Audio/Windens.Audio.csproj" />
+    <ProjectReference Include="../Windens.Display/Windens.Display.csproj" />
     <Resource Include="Windens.ico" />
     <!-- publish.sh が先にビルドしたサービスを同梱する -->
     <EmbeddedResource Include="$(ServiceExe)" LogicalName="Windens.Service.exe" Condition="'$(ServiceExe)' != ''" />

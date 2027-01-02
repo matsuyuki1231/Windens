@@ -8,6 +8,9 @@ struct SettingsView: View {
             statusSection
             if model.peer == nil || needsPairing { PairingSection(model: model) }
             if let layout = model.layout { arrangementSection(layout) }
+            displaySection
+            audioSection
+            microphoneSection
             pointerSection
             keyboardSection
             clipboardSection
@@ -69,6 +72,95 @@ struct SettingsView: View {
             Text("モニターの配置")
         } footer: {
             Text("青いWindowsのモニターをドラッグして、実際の位置に合わせてください。Windowsのモニター同士の並びは、Windowsの設定に従います。")
+        }
+    }
+
+    private var displaySection: some View {
+        Section {
+            LabeledContent("Windowsのサブモニターにする") {
+                Button(model.display.isOpen ? "表示に戻る" : "全画面で始める") { model.startDisplay() }
+                    .disabled(!model.supportsDisplay && !model.display.isOpen)
+            }
+            Picker("画質", selection: $model.preferences.displayQuality) {
+                ForEach(DisplayQuality.allCases) { Text($0.title) }
+            }
+        } header: {
+            Text("サブモニター")
+        } footer: {
+            Text(model.isConnected && !model.supportsDisplay
+                 ? "Windowsのアプリが古いため使えません。新しい版に更新してください。"
+                 : "Macの画面を、Windowsの追加のモニターとして使います。Escの長押しでメニューが開きます。3本指で左右にスワイプすると、接続したままほかの画面に移れます。")
+        }
+    }
+
+    private var audioSection: some View {
+        Section {
+            Toggle("Windowsの音をMacで鳴らす", isOn: $model.preferences.playsAudio)
+            if model.preferences.playsAudio {
+                Picker("鳴らす先", selection: $model.preferences.audioOutput) {
+                    Text("Macの設定に従う").tag(String?.none)
+                    ForEach(model.audio.outputs) { Text($0.name).tag(Optional($0.id)) }
+                    if let id = model.preferences.audioOutput, !model.audio.outputs.contains(where: { $0.id == id }) {
+                        Text("選んだ機器（未接続）").tag(Optional(id))
+                    }
+                }
+                LabeledContent("音量") {
+                    Slider(value: $model.preferences.audioVolume, in: 0...1) { Text("音量") }.labelsHidden()
+                }
+                if let error = model.audio.error { Label(error, systemImage: "exclamationmark.triangle") }
+            }
+        } header: {
+            Text("音声")
+        } footer: {
+            Text(audioMessage)
+        }
+    }
+
+    private var audioMessage: String {
+        if model.isConnected && !model.supportsAudio { return "Windowsのアプリが古いため使えません。新しい版に更新してください。" }
+        return switch model.audioState {
+        case .playing(let device, true): "Windowsの出力先「\(device)」の音を鳴らしています。音が出ないときは、Windowsのサウンド設定でこの出力先を選んでください。"
+        case .playing(let device, false): "「\(device)」と同じ音を鳴らしています。PCからも音が出ます。Macだけで鳴らすには、WindowsのWindensの「音声」の案内に従ってください。"
+        case .unavailable: "Windowsに音声の出力先がありません。WindowsのWindensの「音声」の案内に従ってください。"
+        case .connecting: "接続しています…"
+        case .off: "Macのスピーカーや、Macにつないだイヤホンなどで、Windowsの音を聞けます。"
+        }
+    }
+
+    private var microphoneSection: some View {
+        Section {
+            Toggle("MacのマイクをWindowsで使う", isOn: $model.preferences.usesMicrophone)
+            if model.preferences.usesMicrophone {
+                Picker("マイク", selection: $model.preferences.microphoneInput) {
+                    Text("Macの設定に従う").tag(String?.none)
+                    ForEach(model.microphone.inputs) { Text($0.name).tag(Optional($0.id)) }
+                    if let id = model.preferences.microphoneInput, !model.microphone.inputs.contains(where: { $0.id == id }) {
+                        Text("選んだ機器（未接続）").tag(Optional(id))
+                    }
+                }
+                if model.microphoneDenied {
+                    LabeledContent {
+                        Button("設定を開く") { model.openMicrophoneSettings() }
+                    } label: {
+                        Text("「システム設定 > プライバシーとセキュリティ > マイク」でWindensをオンにしてください。")
+                    }
+                }
+                if let error = model.microphone.error { Label(error, systemImage: "exclamationmark.triangle") }
+            }
+        } header: {
+            Text("マイク")
+        } footer: {
+            Text(microphoneMessage)
+        }
+    }
+
+    private var microphoneMessage: String {
+        if model.isConnected && !model.supportsMicrophone { return "Windowsのアプリが古いため使えません。新しい版に更新してください。" }
+        return switch model.microphoneState {
+        case .live(let device): "Windowsに送っています。Windowsのアプリでは、マイクに「\(device)」を選んでください。Bluetoothイヤホンのマイクを使うと、聞こえる音の質が下がります。"
+        case .unavailable: "Windowsにマイク用の仮想ケーブルがありません。WindowsのWindensの「マイク」の案内に従ってください。"
+        case .connecting: "接続しています…"
+        case .off: "Macや、Macにつないだ機器のマイクを、Discordなどで使えます。オンの間は、Windowsに音を送り続けます。"
         }
     }
 
@@ -135,19 +227,16 @@ private struct PairingSection: View {
     @State private var manualHost = ""
     @State private var code = ""
 
-    private var host: (address: String, port: UInt16)? {
-        if let pc = model.discovered.first(where: { $0.id == selectedID }) { return (pc.host, pc.port) }
-        let address = manualHost.trimmingCharacters(in: .whitespaces)
-        return address.isEmpty ? nil : (address, Wire.defaultPort)
-    }
+    private var selected: DiscoveredPC? { model.discovered.first { $0.id == selectedID } }
+    private var host: String { selected?.host ?? manualHost.trimmingCharacters(in: .whitespaces) }
 
     var body: some View {
         Section {
             Picker("接続先", selection: $selectedID) {
                 Text("IPアドレスを入力").tag(String?.none)
-                ForEach(model.discovered) { Text("\($0.name) (\($0.host))").tag(Optional($0.id)) }
+                ForEach(model.discovered) { Text("\($0.name) (\($0.host)\($0.isWired ? "、有線" : ""))").tag(Optional($0.id)) }
             }
-            if !model.discovered.contains(where: { $0.id == selectedID }) {
+            if selected == nil {
                 TextField("IPアドレス", text: $manualHost, prompt: Text("192.168.1.10"))
             }
             TextField("ペアリングコード", text: $code, prompt: Text("ABCD-EFGH"))
@@ -161,18 +250,18 @@ private struct PairingSection: View {
         } header: {
             Text("Windows PCを登録")
         } footer: {
-            Text("WindowsでWindensを起動し、表示されたコードを入力してください。同じネットワークにあれば自動で見つかります。")
+            Text("WindowsでWindensを起動し、表示されたコードを入力してください。同じネットワークにあるか、LANアダプタとLANケーブルで直結していれば、自動で見つかります。")
         }
         .onChange(of: model.discovered, initial: true) { _, found in
             if selectedID == nil, manualHost.isEmpty { selectedID = found.first?.id }
         }
     }
 
-    private var canPair: Bool { host != nil && Wire.normalizeCode(code).count == 8 && !model.isPairing }
+    private var canPair: Bool { !host.isEmpty && Wire.normalizeCode(code).count == 8 && !model.isPairing }
 
     private func pair() {
-        guard canPair, let host else { return }
-        model.pair(host: host.address, port: host.port, code: code)
+        guard canPair else { return }
+        model.pair(host: host, pc: selected, code: code)
     }
 }
 

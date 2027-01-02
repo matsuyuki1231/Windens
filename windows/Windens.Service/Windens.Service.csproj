@@ -13,5 +13,6 @@
     <PackageReference Include="System.ServiceProcess.ServiceController" Version="10.0.0" />
     <ProjectReference Include="../Windens.Core/Windens.Core.csproj" />
     <ProjectReference Include="../Windens.Input/Windens.Input.csproj" />
+    <ProjectReference Include="../Windens.Audio/Windens.Audio.csproj" />
   </ItemGroup>
 </Project>

@@ -24,21 +24,34 @@ public sealed record ServerIdentity(string Id, string Name, X509Certificate2 Cer
 /// <summary>Mac からの接続を受け付け、認証できた 1 台の入力だけを再生する。</summary>
 public sealed class WindensServer(ServerIdentity identity, PairingManager pairing, IInputSink sink,
     Func<IReadOnlyList<MonitorInfo>> monitors, int port = Wire.DefaultPort,
-    IClipboardBridge? clipboard = null) : IDisposable
+    IClipboardBridge? clipboard = null, IDisplaySource? display = null, IAudioSource? audio = null, IMicrophoneSink? microphone = null) : IDisposable
 {
     private static readonly TimeSpan HandshakeTimeout = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan IdleTimeout = TimeSpan.FromSeconds(5);
+    /// <summary>回線が途切れただけなら、ウィンドウの並びが崩れないよう、つなぎ直すまで仮想モニターを残す。</summary>
+    private static readonly TimeSpan DisplayGrace = TimeSpan.FromSeconds(15);
 
     private readonly CancellationTokenSource _stop = new();
     private readonly SemaphoreSlim _handshakes = new(8);
     private readonly SemaphoreSlim _activation = new(1);
     private readonly byte[] _certHash = SHA256.HashData(identity.Certificate.RawData);
     private volatile Session? _active;
+    private readonly SemaphoreSlim _displayActivation = new(1);
+    private readonly Lock _displayGate = new();
+    private volatile Session? _activeDisplay;
+    private int _displayGeneration;
+    private readonly Slot _audioSlot = new(), _microphoneSlot = new();
     private TcpListener? _listener;
     private UdpClient? _discovery;
 
     /// <summary>接続中の Mac の名前。未接続なら null。</summary>
     public string? ConnectedClient => _active?.Name;
+    /// <summary>仮想モニターを Mac で表示しているか。</summary>
+    public bool IsDisplayActive => _activeDisplay is not null;
+    /// <summary>音を Mac に送っているか。</summary>
+    public bool IsAudioActive => _audioSlot.Current is not null;
+    /// <summary>Mac のマイクを使っているか。</summary>
+    public bool IsMicrophoneActive => _microphoneSlot.Current is not null;
     public int Port { get; private set; } = port;
     public event Action? StatusChanged;
     public event Action<string>? Log;
@@ -86,11 +99,18 @@ public sealed class WindensServer(ServerIdentity identity, PairingManager pairin
         _discovery?.Dispose();
         // 終了時にキーが押されたまま残らないよう、後始末を待つ
         _active?.Finished.Task.Wait(TimeSpan.FromSeconds(1));
+        _activeDisplay?.Finished.Task.Wait(TimeSpan.FromSeconds(3));
+        _audioSlot.Current?.Finished.Task.Wait(TimeSpan.FromSeconds(1));
+        _microphoneSlot.Current?.Finished.Task.Wait(TimeSpan.FromSeconds(1));
+        ReleaseDisplay(Interlocked.Increment(ref _displayGeneration));
     }
 
     private void OnClientRemoved(string id)
     {
-        if (_active is { } session && session.ClientId == id) session.Cancel();
+        if (_active is { } active && active.ClientId == id) active.Cancel();
+        if (_activeDisplay is { } shown && shown.ClientId == id) shown.Cancel();
+        foreach (var slot in (Slot[])[_audioSlot, _microphoneSlot])
+            if (slot.Current is { } session && session.ClientId == id) session.Cancel();
     }
 
     private async void OnClipboardChanged(ClipboardContent content)
@@ -152,7 +172,13 @@ public sealed class WindensServer(ServerIdentity identity, PairingManager pairin
             }
             _handshakes.Release();
             handshaking = false;
-            await RunSessionAsync(session).ConfigureAwait(false);
+            await (session.Channel switch
+            {
+                "display" => RunDisplayAsync(session, display!),
+                "audio" => RunAudioAsync(session, audio!),
+                "microphone" => RunMicrophoneAsync(session, microphone!),
+                _ => RunSessionAsync(session),
+            }).ConfigureAwait(false);
         }
         catch (Exception e) when (IsConnectionError(e))
         {
@@ -170,10 +196,13 @@ public sealed class WindensServer(ServerIdentity identity, PairingManager pairin
 
     private async Task<Session?> AuthenticateAsync(SslStream tls, CancellationToken ct)
     {
+        string[] features = [.. display is null ? [] : (string[])["display"], .. audio is null ? [] : (string[])["audio"],
+            .. microphone is null ? [] : (string[])["microphone"]];
         var serverNonce = RandomNumberGenerator.GetBytes(32);
         await tls.WriteAsync(Wire.Encode(new ControlMessage
         {
             T = "hello", Version = Wire.Version, Id = identity.Id, Name = identity.Name, Nonce = serverNonce,
+            Features = features.Length == 0 ? null : features,
         }), ct).ConfigureAwait(false);
 
         var auth = Wire.ParseControl(await Wire.ReadFrameAsync(tls, ct).ConfigureAwait(false));
@@ -189,6 +218,9 @@ public sealed class WindensServer(ServerIdentity identity, PairingManager pairin
         }
 
         if (auth.Version != Wire.Version) return await Reject("version").ConfigureAwait(false);
+
+        // 映像用と音声用の接続は、ペアリング済みの Mac だけが使える
+        if (auth.Channel is { } channel && (!features.Contains(channel) || auth.Mode == "pair")) return await Reject("version").ConfigureAwait(false);
 
         byte[] key;
         byte[]? issued = null;
@@ -215,7 +247,7 @@ public sealed class WindensServer(ServerIdentity identity, PairingManager pairin
         {
             T = "ok", Proof = Wire.Proof(key, "server", _certHash, serverNonce, clientNonce), Key = issued,
         }), ct).ConfigureAwait(false);
-        return new Session(tls, id, name, _stop.Token);
+        return new Session(tls, id, name, auth.Channel, _stop.Token);
 
         bool Verify(byte[] k) => CryptographicOperations.FixedTimeEquals(
             proof, Wire.Proof(k, "client", _certHash, serverNonce, clientNonce));
@@ -300,6 +332,164 @@ public sealed class WindensServer(ServerIdentity identity, PairingManager pairin
         }
     }
 
+    /// <summary>入力の接続とは別の接続で、仮想モニターの映像を送る。</summary>
+    private async Task RunDisplayAsync(Session session, IDisplaySource source)
+    {
+        await _displayActivation.WaitAsync(_stop.Token).ConfigureAwait(false);
+        try
+        {
+            if (_activeDisplay is { } previous)
+            {
+                previous.Cancel();
+                await previous.Finished.Task.ConfigureAwait(false);
+            }
+            _activeDisplay = session;
+        }
+        finally { _displayActivation.Release(); }
+
+        var generation = Interlocked.Increment(ref _displayGeneration);
+        var pump = new DisplayPump(source, _displayGate, frame => session.SendAsync(frame, session.Token), session.Token);
+        var pumping = Task.CompletedTask;
+        var ended = false;
+        try
+        {
+            if (pairing.KeyFor(session.ClientId) is null) return;
+            StatusChanged?.Invoke();
+            pumping = Task.Factory.StartNew(() => PumpDisplay(pump, session), CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            while (!ended)
+            {
+                using var idle = CancellationTokenSource.CreateLinkedTokenSource(session.Token);
+                idle.CancelAfter(IdleTimeout);
+                var frame = await Wire.ReadFrameAsync(session.Stream, idle.Token).ConfigureAwait(false);
+                switch (frame.Type)
+                {
+                    case FrameType.Ping:
+                        await session.SendAsync(Wire.Encode(FrameType.Pong, []), session.Token).ConfigureAwait(false);
+                        break;
+                    case FrameType.MediaAck:
+                        pump.Acknowledge();
+                        break;
+                    case FrameType.Json:
+                        switch (Wire.ParseControl(frame))
+                        {
+                            case { T: "display", Width: { } width, Height: { } height, Megabits: { } megabits }:
+                                var request = new DisplayRequest(width, height, megabits);
+                                if (!request.IsValid) throw new InvalidDataException("bad display request");
+                                pump.Request(request);
+                                break;
+                            case { T: "display-visible", Enabled: { } visible }: pump.SetPaused(!visible); break;
+                            case { T: "keyframe" }: pump.RequestKey(); break;
+                            case { T: "display-end" }: ended = true; break;
+                        }
+                        break;
+                }
+            }
+        }
+        finally
+        {
+            session.Cancel();
+            await pumping.ConfigureAwait(false);
+            Interlocked.CompareExchange(ref _activeDisplay, null, session);
+            session.Finished.TrySetResult();
+            StatusChanged?.Invoke();
+            _ = ReleaseDisplayLaterAsync(generation, ended ? TimeSpan.Zero : DisplayGrace);
+        }
+    }
+
+    private void PumpDisplay(DisplayPump pump, Session session)
+    {
+        try { pump.Run(); }
+        catch (DisplayException e)
+        {
+            Log?.Invoke($"仮想モニターを表示できません: {e}");
+            try { session.SendAsync(Wire.Encode(new ControlMessage { T = "display-error", Error = e.Code }), session.Token).Wait(TimeSpan.FromSeconds(2)); }
+            catch (AggregateException) { } // 既に切断されている
+        }
+        catch (Exception e) when (IsConnectionError(e)) { session.Cancel(); }
+        catch (Exception e)
+        {
+            Log?.Invoke($"予期しないエラー: {e}");
+            session.Cancel();
+        }
+    }
+
+    /// <summary>入力とも映像とも別の接続で、Windows の音を送る。</summary>
+    private Task RunAudioAsync(Session session, IAudioSource source)
+    {
+        var pump = new AudioPump(source, frame => session.SendAsync(frame, session.Token), session.Token);
+        return RunSoundAsync(session, _audioSlot, pump.Run, _ => { });
+    }
+
+    /// <summary>さらに別の接続で、Mac のマイクの音を受け取る。</summary>
+    private Task RunMicrophoneAsync(Session session, IMicrophoneSink sink)
+    {
+        var pump = new MicrophonePump(sink, frame => session.SendAsync(frame, session.Token), session.Token);
+        return RunSoundAsync(session, _microphoneSlot, pump.Run, pump.Receive);
+    }
+
+    private async Task RunSoundAsync(Session session, Slot slot, Action pump, Action<byte[]> receive)
+    {
+        await slot.EnterAsync(session, _stop.Token).ConfigureAwait(false);
+        var pumping = Task.CompletedTask;
+        try
+        {
+            if (pairing.KeyFor(session.ClientId) is null) return;
+            StatusChanged?.Invoke();
+            pumping = Task.Factory.StartNew(() => PumpSound(pump, session), CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            while (true)
+            {
+                using var idle = CancellationTokenSource.CreateLinkedTokenSource(session.Token);
+                idle.CancelAfter(IdleTimeout);
+                var frame = await Wire.ReadFrameAsync(session.Stream, idle.Token).ConfigureAwait(false);
+                if (frame.Type == FrameType.Ping) await session.SendAsync(Wire.Encode(FrameType.Pong, []), session.Token).ConfigureAwait(false);
+                else if (frame.Type == FrameType.AudioData) receive(frame.Payload);
+            }
+        }
+        finally
+        {
+            session.Cancel();
+            await pumping.ConfigureAwait(false);
+            slot.Leave(session);
+            StatusChanged?.Invoke();
+        }
+    }
+
+    private void PumpSound(Action pump, Session session)
+    {
+        try { pump(); }
+        catch (Exception e) when (IsConnectionError(e)) { }
+        catch (Exception e) { Log?.Invoke($"予期しないエラー: {e}"); }
+        finally { session.Cancel(); }
+    }
+
+    private async Task ReleaseDisplayLaterAsync(int generation, TimeSpan delay)
+    {
+        try { await Task.Delay(delay, _stop.Token).ConfigureAwait(false); }
+        catch (OperationCanceledException) { return; } // Dispose が外す
+        ReleaseDisplay(generation);
+    }
+
+    /// <summary>Mac で表示していなければ、仮想モニターを設定どおりの状態に戻す。起動した直後や、設定を変えたときに使う。</summary>
+    public void ReleaseIdleDisplay()
+    {
+        lock (_displayGate)
+        {
+            if (IsDisplayActive) return;
+            try { display?.Release(); }
+            catch (Exception e) { Log?.Invoke($"仮想モニターを外せません: {e}"); }
+        }
+    }
+
+    private void ReleaseDisplay(int generation)
+    {
+        lock (_displayGate)
+        {
+            if (Volatile.Read(ref _displayGeneration) != generation) return; // もう次の接続が使っている
+            try { display?.Release(); }
+            catch (Exception e) { Log?.Invoke($"仮想モニターを外せません: {e}"); }
+        }
+    }
+
     private async Task DiscoveryLoopAsync(UdpClient udp)
     {
         var reply = JsonSerializer.SerializeToUtf8Bytes(new { id = identity.Id, name = identity.Name, port = Port }, Wire.Json);
@@ -322,6 +512,36 @@ public sealed class WindensServer(ServerIdentity identity, PairingManager pairin
         e is IOException or SocketException or OperationCanceledException or ObjectDisposedException
             or AuthenticationException or JsonException or InvalidDataException;
 
+    /// <summary>同時に 1 つだけの接続。新しい接続は、前の接続の後始末を待ってから入れ替わる。</summary>
+    private sealed class Slot
+    {
+        private readonly SemaphoreSlim _entry = new(1);
+        private volatile Session? _current;
+
+        public Session? Current => _current;
+
+        public async Task EnterAsync(Session session, CancellationToken stop)
+        {
+            await _entry.WaitAsync(stop).ConfigureAwait(false);
+            try
+            {
+                if (_current is { } previous)
+                {
+                    previous.Cancel();
+                    await previous.Finished.Task.ConfigureAwait(false);
+                }
+                _current = session;
+            }
+            finally { _entry.Release(); }
+        }
+
+        public void Leave(Session session)
+        {
+            Interlocked.CompareExchange(ref _current, null, session);
+            session.Finished.TrySetResult();
+        }
+    }
+
     private sealed class Session
     {
         private readonly CancellationTokenSource _cts;
@@ -329,9 +549,9 @@ public sealed class WindensServer(ServerIdentity identity, PairingManager pairin
         private int _clipboardVersion;
         private volatile bool _clipboardEnabled;
 
-        public Session(SslStream stream, string clientId, string name, CancellationToken stop)
+        public Session(SslStream stream, string clientId, string name, string? channel, CancellationToken stop)
         {
-            (Stream, ClientId, Name) = (stream, clientId, name);
+            (Stream, ClientId, Name, Channel) = (stream, clientId, name, channel);
             _cts = CancellationTokenSource.CreateLinkedTokenSource(stop);
             Files = new FileTransfer(frame => SendAsync(frame, Token));
         }
@@ -339,6 +559,8 @@ public sealed class WindensServer(ServerIdentity identity, PairingManager pairin
         public SslStream Stream { get; }
         public string ClientId { get; }
         public string Name { get; }
+        /// <summary>映像用は display、Windows の音は audio、Mac のマイクは microphone、入力用は null。</summary>
+        public string? Channel { get; }
         /// <summary>Mac でコピーされたファイルの取り寄せ。</summary>
         public FileTransfer Files { get; }
         /// <summary>Windows でコピーされ、Mac に渡すファイル。</summary>

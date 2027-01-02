@@ -265,3 +265,21 @@ private func above(_ monitors: [WinMonitor] = [monitor("1", 0, 0, 1920, 1080, pr
         #expect(map.winKey(for: 0x36) == .extended(0x5C))
     }
 }
+
+@Suite struct DiscoveryTests {
+    private func pc(_ id: String, _ host: String, _ interface: String?, wired: Bool) -> DiscoveredPC {
+        DiscoveredPC(id: id, name: id, host: host, port: 1, interface: interface, isWired: wired)
+    }
+
+    @Test func prefersWiredRouteRegardlessOfOrder() {
+        let wifi = pc("a", "192.168.1.2", "en0", wired: false), cable = pc("a", "169.254.3.4", "en1", wired: true)
+        #expect(Discovery.preferred([wifi, cable]) == [cable])
+        #expect(Discovery.preferred([cable, wifi]) == [cable])
+        #expect(Discovery.preferred([pc("b", "1.1.1.1", nil, wired: false), wifi]).map(\.id) == ["a", "b"])
+    }
+
+    @Test func scopesHostToInterface() {
+        #expect(pc("a", "169.254.3.4", "en1", wired: true).scopedHost == "169.254.3.4%en1")
+        #expect(pc("a", "127.0.0.1", nil, wired: false).scopedHost == "127.0.0.1")
+    }
+}

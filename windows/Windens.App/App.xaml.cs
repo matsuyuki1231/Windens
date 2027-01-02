@@ -2,7 +2,9 @@ using System.Diagnostics;
 using System.Net.Sockets;
 using System.Windows;
 using Microsoft.Win32;
+using Windens.Audio;
 using Windens.Core;
+using Windens.Display;
 using Windens.Input;
 using Forms = System.Windows.Forms;
 
@@ -45,7 +47,10 @@ public partial class App : System.Windows.Application
         _clipboard = new WindowsClipboard();
         var router = new ElevatedRouter(new WindowsInputSink());
         _elevated = new ElevatedAccess(router);
-        _server = new WindensServer(settings.Identity, pairing, router, WindowsMonitors.Current, clipboard: _clipboard);
+        var display = new WindowsDisplaySource(Settings.DisplayPath);
+        var audio = new WindowsAudioSource(Settings.AudioPath);
+        var microphone = new WindowsMicrophone(Settings.MicrophonePath, audio);
+        _server = new WindensServer(settings.Identity, pairing, router, VirtualMonitor.AllMonitors, clipboard: _clipboard, display: display, audio: audio, microphone: microphone);
         try
         {
             _server.Start();
@@ -58,7 +63,9 @@ public partial class App : System.Windows.Application
         }
 
         _elevated.Start();
-        _window = new MainWindow(_server, pairing, _elevated);
+        // ドライバを入れた直後や、前回外せずに終わったときは、見えないモニターがつながっているので外す
+        _ = Task.Run(_server.ReleaseIdleDisplay);
+        _window = new MainWindow(_server, pairing, _elevated, display, audio, microphone);
         ThreadPool.RegisterWaitForSingleObject(_showRequest, (_, _) => Dispatcher.BeginInvoke(ShowWindow), null, Timeout.Infinite, false);
 
         var menu = new Forms.ContextMenuStrip();
