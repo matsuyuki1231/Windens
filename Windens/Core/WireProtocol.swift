@@ -10,6 +10,8 @@ nonisolated enum FrameType: UInt8, Sendable {
     case enter = 0x10, leave = 0x11, mouseMove = 0x12, mouseButton = 0x13, wheel = 0x14, key = 0x15
     case clipboardStart = 0x20, clipboardData = 0x21
     case fileOffer = 0x30, fileList = 0x31, fileRead = 0x32, fileData = 0x33
+    case mediaStart = 0x40, mediaData = 0x41, cursorMove = 0x42, mediaAck = 0x43
+    case audioData = 0x50
 }
 
 nonisolated struct WinMonitor: Codable, Equatable, Identifiable, Sendable {
@@ -21,7 +23,10 @@ nonisolated struct WinMonitor: Codable, Equatable, Identifiable, Sendable {
     var height: Int
     var scale: Double
     var primary: Bool
+    /// Mac に映すための仮想モニターか。以前の版の Windows からは届かない。
+    var virtual: Bool?
 
+    var isVirtual: Bool { virtual ?? false }
     var frame: CGRect { CGRect(x: x, y: y, width: width, height: height) }
 }
 
@@ -37,6 +42,11 @@ nonisolated struct ControlMessage: Codable, Sendable {
     var error: String?
     var monitors: [WinMonitor]?
     var enabled: Bool?
+    var features: [String]?
+    var channel: String?
+    var width: Int?
+    var height: Int?
+    var megabits: Int?
 }
 
 /// Windows へ送る入力。

@@ -23,6 +23,8 @@ nonisolated struct PointerEngine: Sendable {
     /// 端で何ポイント分押し込んだら隣へ移るか。
     var pushThreshold = 40.0
     var speed = 1.0
+    /// サブモニターの表示中。端に押し込んでも Mac に戻らない。
+    var isCaptive = false
 
     private(set) var remotePosition: CGPoint?
     private var pushed = 0.0
@@ -33,6 +35,15 @@ nonisolated struct PointerEngine: Sendable {
     mutating func reset() {
         remotePosition = nil
         pushed = 0
+    }
+
+    /// 端を通らずに Windows へ入る。モニターの外を指していれば、最も近い位置に直す。
+    mutating func enter(at pixel: CGPoint) -> CGPoint? {
+        guard let layout, !layout.monitors.isEmpty else { return nil }
+        pushed = 0
+        let position = Self.nearest(to: pixel, in: layout.monitors)
+        remotePosition = position
+        return CGPoint(x: position.x.rounded(.down), y: position.y.rounded(.down))
     }
 
     mutating func localMove(at location: CGPoint, delta: CGVector, buttonsDown: Bool, time: TimeInterval) -> Result {
@@ -82,7 +93,7 @@ nonisolated struct PointerEngine: Sendable {
         }
         remotePosition = position
 
-        if !buttonsDown {
+        if !buttonsDown, !isCaptive {
             let rect = layout.macRect(of: current)
             for (edge, amount) in Self.edges(toward: blocked) {
                 let probe = Self.probe(beyond: edge, of: rect, from: layout.macPoint(fromPixel: position))

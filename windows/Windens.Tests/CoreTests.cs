@@ -287,4 +287,192 @@ public class CoreTests
         }
         finally { Directory.Delete(root, true); }
     }
+
+    [Fact]
+    public void ChoosesModeThatFitsTheMac()
+    {
+        DisplayMode[] modes = [new(1920, 1080, 60), new(2560, 1440, 144), new(2560, 1440, 60), new(3840, 2160, 60)];
+        Assert.Equal(new DisplayMode(2560, 1440, 60), DisplayModes.Choose(modes, 3024, 1900));
+        Assert.Equal(new DisplayMode(1920, 1080, 60), DisplayModes.Choose(modes, 800, 600));
+        Assert.Equal(new DisplayMode(3024, 1900, 60), DisplayModes.Choose([.. modes, new(3024, 1900, 60)], 3024, 1900));
+        Assert.Null(DisplayModes.Choose([], 1, 1));
+    }
+
+    [Fact]
+    public void AddsResolutionOnceAndKeepsOtherSettings()
+    {
+        var xml = "<?xml version='1.0' encoding='utf-8'?>\n<!-- c --><vdd_settings><monitors><count>1</count></monitors><resolutions><resolution><width>1920</width><height>1080</height><refresh_rate>60</refresh_rate></resolution></resolutions></vdd_settings>"u8.ToArray();
+        var added = DriverSettings.AddResolution(xml, 3024, 1900);
+        var text = System.Text.Encoding.UTF8.GetString(added!);
+        Assert.Contains("<width>3024</width><height>1900</height><refresh_rate>60</refresh_rate>", text);
+        Assert.Contains("<!-- c -->", text);
+        Assert.Contains("<count>1</count>", text);
+        Assert.StartsWith("<?xml", text);
+        Assert.Null(DriverSettings.AddResolution(added!, 3024, 1900));
+        Assert.Null(DriverSettings.AddResolution(xml, 1920, 1080));
+        Assert.Throws<InvalidDataException>(() => DriverSettings.AddResolution("<x/>"u8.ToArray(), 1, 1));
+    }
+
+    [Fact]
+    public void DriverUpdateRunsOnlySystemPrograms()
+    {
+        var script = new InstallScript(@"C:\Windows\system32", @"C:\Program Files\Windens", "WindensInput")
+            .UpdateDriver(@"C:\Temp\s.xml", @"C:\VirtualDisplayDriver\vdd_settings.xml", @"ROOT\DISPLAY\0000");
+        Assert.Contains(@"copy /b /y ""C:\Temp\s.xml"" ""C:\VirtualDisplayDriver\vdd_settings.xml.new""", script);
+        Assert.Contains(@"""C:\Windows\system32\pnputil.exe"" /restart-device ""ROOT\DISPLAY\0000"" || exit 4", script);
+    }
+
+    [Fact]
+    public void ConvertsCursorShapes()
+    {
+        // 左から 黒、白、透明、反転、透明
+        var mono = CursorShape.Convert(CursorShape.Monochrome, 5, 2, 2, [0b00111000, 0, 0b01010000, 0])!;
+        uint[] Pixels(MediaPacket p) => [.. Enumerable.Range(0, p.Width * p.Height).Select(i => BitConverter.ToUInt32(p.Data, i * 4))];
+        Assert.Equal((5, 1), (mono.Width, mono.Height));
+        Assert.Equal([0xFF000000, 0xFFFFFFFF, 0xFFFFFFFF, 0xFF000000, 0xFFFFFFFF], Pixels(mono));
+        var color = CursorShape.Convert(CursorShape.Color, 1, 1, 4, [255, 0, 100, 128])!;
+        Assert.Equal([0x80320080u], Pixels(color));
+        var masked = CursorShape.Convert(CursorShape.MaskedColor, 3, 1, 12, [1, 2, 3, 0, 0, 0, 0, 255, 0, 0, 0, 255])!;
+        Assert.Equal([0xFF030201u, 0u, 0u], Pixels(masked));
+        Assert.Null(CursorShape.Convert(CursorShape.Color, 64, 64, 256, new byte[10]));
+    }
+
+    [Fact]
+    public void FindsParameterSets()
+    {
+        Assert.True(AnnexB.HasParameterSets([0, 0, 0, 1, 0x40, 1, 9, 0, 0, 1, 0x42, 1], true));
+        Assert.False(AnnexB.HasParameterSets([0, 0, 0, 1, 0x26, 1, 9], true));
+        Assert.True(AnnexB.HasParameterSets([0, 0, 1, 0x67, 1], false));
+        Assert.False(AnnexB.HasParameterSets([0, 0, 1, 0x65, 1], false));
+    }
+
+    [Fact]
+    public void SplitsMediaIntoFrames()
+    {
+        var frames = new MediaPacket(MediaKind.Video, 3024, 1900, new byte[70_000], IsKey: true, IsHevc: true).Frames().ToList();
+        Assert.Equal(4, frames.Count);
+        Assert.Equal([0, 0, 0, 10, 0x40, 0, 3, 0x0B, 0xD0, 0x07, 0x6C, 0, 1, 0x11, 0x70], frames[0]);
+        Assert.Equal(70_000, frames.Skip(1).Sum(f => f.Length - 5));
+    }
+
+    [Fact]
+    public void DriverInstallRunsOnlySystemProgramsAndKeepsSettings()
+    {
+        const string folder = @"C:\Program Files\Windens", temp = @"C:\Users\a & b\AppData\Local\Temp\Windens-x";
+        var script = new InstallScript(@"C:\Windows\system32", folder, "WindensInput").InstallDriver("WindensDriverSetup",
+            ($@"{temp}\Windens.DriverSetup.exe", $@"{folder}\Windens.DriverSetup.exe"), ("WindensMonitor", $@"{folder}\Windens.Monitor.exe"), $@"{folder}\Driver",
+            [($@"{temp}\MttVDD.inf", "MttVDD.inf"), ($@"{temp}\MttVDD.cat", "MttVDD.cat"), ($@"{temp}\MttVDD.dll", "MttVDD.dll")],
+            ($@"{temp}\vdd_settings.xml", @"C:\VirtualDisplayDriver\vdd_settings.xml"));
+        var programs = System.Text.RegularExpressions.Regex.Matches(script, @"(?:[&|] |/c "")\(*""([^""]+)""").Select(m => m.Groups[1].Value).ToList();
+        Assert.Contains(@"C:\Windows\system32\pnputil.exe", programs);
+        Assert.All(programs, p => Assert.StartsWith(@"C:\Windows\system32\", p));
+        Assert.Contains($@"/add-driver ""{folder}\Driver\MttVDD.inf"" || exit 5", script); // 一時フォルダからは入れない
+        Assert.Contains($@"binPath= ""\""{folder}\Windens.DriverSetup.exe\"" driver-setup""", script);
+        Assert.Contains(@"(if not exist ""C:\VirtualDisplayDriver\vdd_settings.xml"" (mkdir ""C:\VirtualDisplayDriver""", script);
+        Assert.Equal(0, script.Count(c => c == '"') % 2);
+        Assert.Equal(script.Count(c => c == '('), script.Count(c => c == ')'));
+        Assert.True(script.Length < 8000, $"{script.Length}");
+    }
+
+    [Fact]
+    public void MonitorSwitchCanBeStartedButNotChangedByUsers()
+    {
+        const string folder = @"C:\Program Files\Windens", exe = $@"{folder}\Windens.Monitor.exe";
+        var script = new InstallScript(@"C:\Windows\system32", folder, "WindensInput");
+        var text = script.InstallMonitorSwitch("WindensMonitor", (@"C:\Temp\a & b\s.exe", exe));
+        Assert.Contains($@"binPath= ""\""{exe}\"" monitor-switch"" start= auto obj= LocalSystem", text);
+        var rights = System.Text.RegularExpressions.Regex.Match(text, @"\(A;;([A-Z]+);;;IU\)").Groups[1].Value.Chunk(2).Select(c => new string(c)).ToList();
+        Assert.Contains("RP", rights);
+        Assert.Contains("CR", rights);
+        foreach (var denied in (string[])["DC", "WP", "SD", "WD", "WO"]) Assert.DoesNotContain(denied, rights);
+        Assert.Equal(0, text.Count(c => c == '"') % 2);
+        Assert.Equal(text.Count(c => c == '('), text.Count(c => c == ')'));
+
+        // 無効の間は読み込み直せないので、設定だけを置き換える
+        Assert.DoesNotContain("pnputil", script.UpdateDriver(@"C:\Temp\s.xml", @"C:\V\vdd_settings.xml", null));
+        Assert.Contains("/restart-device", script.UpdateDriver(@"C:\Temp\s.xml", @"C:\V\vdd_settings.xml", @"ROOT\DISPLAY\0000"));
+    }
+
+    [Fact]
+    public void RejectsUnexpectedDriverPackage()
+    {
+        var output = new MemoryStream();
+        using (var zip = new System.IO.Compression.ZipArchive(output, System.IO.Compression.ZipArchiveMode.Create, true))
+            foreach (var name in (string[])["MttVDD.inf", "MttVDD.cat", "MttVDD.dll", "vdd_settings.xml"])
+                using (var entry = zip.CreateEntry(name).Open()) entry.Write(System.Text.Encoding.UTF8.GetBytes(name));
+        var data = output.ToArray();
+        Assert.Throws<InvalidDataException>(() => DriverPackage.Open(data)); // 固定したハッシュと違う
+        var hash = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(data));
+        Assert.Equal("MttVDD.dll"u8.ToArray(), DriverPackage.Open(data, hash).Library);
+    }
+
+    [Fact]
+    public void AudioNamingAcceptsOnlyDeviceIds()
+    {
+        const string id = "{0.0.0.00000000}.{4b1c2d3e-0000-4abc-8def-0123456789ab}", folder = @"C:\Program Files\Windens";
+        var script = new InstallScript(@"C:\Windows\system32", folder, "WindensInput");
+        var setup = (@"C:\Temp\a & b\s.exe", $@"{folder}\Windens.DriverSetup.exe");
+        var text = script.NameAudioDevice("WindensDriverSetup", setup, id);
+        Assert.Contains($@"binPath= ""\""{folder}\Windens.DriverSetup.exe\"" audio-name {id}""", text);
+        Assert.Equal(0, text.Count(c => c == '"') % 2);
+        Assert.True(AudioDeviceId.IsValid(id));
+        Assert.True(AudioDeviceId.IsValid(id.Replace("0.0.0", "0.0.1"))); // マイク
+        foreach (var bad in (string[])["", id + "\n", id + " & calc", "\"" + id, id.Replace("0.0.0", "0.0.2")])
+            Assert.Throws<ArgumentException>(() => script.NameAudioDevice("WindensDriverSetup", setup, bad));
+    }
+
+    private static byte[] Tone(int start, int count)
+    {
+        var data = new byte[count * 4];
+        for (var i = 0; i < count; i++)
+        {
+            var value = (short)(Math.Sin((start + i) * 2 * Math.PI * 440 / 48000) * 16000);
+            BitConverter.TryWriteBytes(data.AsSpan(i * 4), value);
+            BitConverter.TryWriteBytes(data.AsSpan(i * 4 + 2), (short)-value);
+        }
+        return data;
+    }
+
+    /// <summary>相手の時計が 0.1% ずれていても、途切れず、ためる量も増え続けない。</summary>
+    [Theory]
+    [InlineData(-0.001)]
+    [InlineData(0.001)]
+    public void AudioBufferFollowsClockDrift(double drift)
+    {
+        var buffer = new AudioBuffer();
+        buffer.Write(Tone(0, 2400));
+        var (sent, due, previous, jump, peak) = (2400, 2400.0, 0f, 0f, 0f);
+        var output = new float[960];
+        for (var i = 0; i < 6000; i++)
+        {
+            due += 480 * (1 + drift);
+            buffer.Write(Tone(sent, (int)due - sent));
+            sent = (int)due;
+            buffer.Read(output);
+            for (var j = 0; j < output.Length; j += 2)
+            {
+                Assert.Equal(output[j], -output[j + 1]);
+                (jump, peak, previous) = (Math.Max(jump, Math.Abs(output[j] - previous)), Math.Max(peak, output[j]), output[j]);
+            }
+        }
+        Assert.InRange(jump, 0, 0.03f);
+        Assert.InRange(peak, 0.47f, 0.5f);
+        Assert.InRange(buffer.Level, 480, AudioBuffer.MaxTarget);
+    }
+
+    [Fact]
+    public void AudioBufferLimitsDelayAndAdaptsToJitter()
+    {
+        var buffer = new AudioBuffer();
+        var (output, initial) = (new float[960], buffer.Target);
+        buffer.Read(output);
+        Assert.All(output, v => Assert.Equal(0, v));
+        buffer.Write(Tone(0, 48000 * 3)); // 3 秒分が一度に届いた
+        buffer.Read(output);
+        Assert.True(buffer.Level <= buffer.Target);
+        for (var i = 0; i < 5; i++) buffer.Read(output);
+        buffer.Write(Tone(0, 480)); // 少しだけ途切れた
+        Assert.True(buffer.Target > initial);
+        buffer.Write([1, 2, 3]);
+    }
 }

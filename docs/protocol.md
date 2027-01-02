@@ -22,6 +22,11 @@ MacがクライアントとしてTCP 45820番に接続し、TLS 1.2以上で通�
 | 0x31 | FileList | 双方向 | 要求番号, 提供番号 (uint32) |
 | 0x32 | FileRead | 双方向 | 要求番号, 提供番号, 一覧での位置 (uint32), 開始位置 (uint64), 長さ (uint32、最大1MiB) |
 | 0x33 | FileData | 双方向 | 要求番号 (uint32), 状態 (uint8: 0 続きあり, 1 終わり, 2 失敗), 内容の断片 |
+| 0x40 | MediaStart | Win→Mac | 種類 (uint8: 0 映像, 1 カーソルの形), フラグ (bit0 キーフレーム, bit1 HEVC), 幅, 高さ (uint16), 全体の長さ (uint32、最大32MiB) |
+| 0x41 | MediaData | Win→Mac | 内容の断片。映像はAnnex B形式のH.264かHEVC、カーソルの形は乗算済みBGRA |
+| 0x42 | CursorMove | Win→Mac | 表示 (uint8), x, y (int32)。仮想モニター内での、カーソルの絵の左上 |
+| 0x43 | MediaAck | Mac→Win | なし。映像を1フレーム受け取り終えた |
+| 0x50 | AudioData | 両方向 | 音の断片。48kHz、ステレオ、16ビット整数(リトルエンディアン、左右交互)。最大20ミリ秒 |
 
 Macは1秒ごとにPingを送る。Macは4秒、Windowsは5秒受信がなければ切断とみなす。
 
@@ -55,6 +60,42 @@ Macが`{"t":"clipboard","enabled":true}`を送ると共有が始まる。それ�
 - Mac→Windows: 一覧も中身も、貼り付けられたときに要求する。Windowsで使えない文字と名前は置き換える
 - Windows→Mac: 一覧はすぐに要求し、同じ名前と大きさの仮のファイルを一時フォルダに置く。中身は、Finderが読もうとしたとき(NSFilePresenter)に要求する。取り寄せられなければ仮のファイルを消し、コピーをエラーにする
 
+## サブモニター
+
+仮想モニターの映像は、入力を遅らせないよう別の接続で送る。Windowsが対応していれば`hello`の`features`に`display`が入る。
+Macは同じポートにもう1本接続し、`auth`に`channel: "display"`を付けて、発行済みの鍵で認証する。この接続は入力用の接続を置き換えない。
+
+- Mac→Win `display`: `width`, `height`(ピクセル), `megabits`。仮想モニターをつないで送信を始める。途中で送ると設定を変える
+- Win→Mac `display`: `id`(`monitors`の`id`), `width`, `height`。実際の大きさ。同じ解像度がなければ、収まる中で最大のものになる
+- Win→Mac `display-error`: `error`(`no-driver` / `attach-failed` / `capture-failed` / `encoder-failed`)
+- Mac→Win `display-visible`: `enabled`。見えていない間は、仮想モニターを残して映像だけを止める
+- Mac→Win `keyframe`: 復号をやり直すために、キーフレームを求める
+- Mac→Win `display-end`: 仮想モニターをすぐに外す。これがないまま切断されたときは15秒待って外す
+
+Windowsは、MediaAckが届いていない映像が3フレームあれば次を作らない。`monitors`では、仮想モニターに`virtual: true`が付く。
+
+## 音声
+
+Windowsが対応していれば`features`に`audio`が入る。Macは映像と同じように、`auth`に`channel: "audio"`を付けた接続をもう1本作る。認証が済むと、Windowsは切断されるまで音を送る。
+
+- Win→Mac `audio`: `name`(出力先の名前), `enabled`(仮想の出力先で、音がMacだけから出るなら`true`)。取り込みを始めたときと、出力先が変わったときに送る
+- Win→Mac `audio-error`: `error`(`unavailable`)。取り込める出力先がない。Windowsは開けるまで試し続ける
+
+何も鳴っていない間はAudioDataを送らない。Macは30〜150ミリ秒分をためてから鳴らし、両者の時計のずれは再生の速さをわずかに変えて吸収する。
+
+## マイク
+
+Windowsが対応していれば`features`に`microphone`が入る。Macは`auth`に`channel: "microphone"`を付けた接続をもう1本作る。
+
+- Win→Mac `audio`: `name`(アプリがマイクとして選ぶ機器の名前), `enabled: true`。受け取る準備ができた。Macはこれを待ってからマイクを使い始め、AudioDataを送る
+- Win→Mac `audio-error`: `error`(`unavailable`)。仮想ケーブルがない。Macはマイクを止める。Windowsは開けるまで試し続ける
+
+回線が詰まっている間の音は、Macが捨てる。Windowsは、Macと同じ方式で音をためてから仮想ケーブルに流す。
+
 ## 自動検出
 
 MacがUDP 45820番に`WINDENS-DISCOVER-1`をブロードキャストし、Windowsが`{"id","name","port"}`を返す。
+
+Macはインターフェースごとに送り、返事が届いたインターフェースを指定して接続する。同じ`id`が複数の経路で見つかれば有線を選ぶ。
+LANケーブルで直結したときは、両方に自動で割り当てられるリンクローカルアドレス(169.254.0.0/16)で同じことをする。
+有線以外で接続中は、有線のインターフェースだけを探し続ける。見つかれば同じ鍵で新しく接続し、認証が済んでから前の接続を閉じる。Windowsは常に新しい接続を優先する。

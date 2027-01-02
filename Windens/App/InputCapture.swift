@@ -28,12 +28,20 @@ nonisolated final class InputCapture: @unchecked Sendable {
     private var parkPoint = CGPoint.zero
     private var warp: (jump: CGVector, time: TimeInterval)?
     private var scrollRemainder = CGVector.zero
+    private var escape = EscapeHold()
+    /// サブモニターの表示から戻ったときに使う、通常の配置。
+    private var normalLayout: DisplayLayout?
+    private var displayPosition: CGPoint?
+
+    private static let escapeCode: UInt16 = 0x35
+    private static let holdDuration = 0.6
 
     init(onRemoteChange: @escaping @Sendable (Bool) -> Void) {
         self.onRemoteChange = onRemoteChange
     }
 
     var isRunning: Bool { lock.withLock { tap != nil } }
+    var isShowingDisplay: Bool { lock.withLock { engine.isCaptive } }
 
     /// アクセシビリティの許可がないと失敗する。
     func start() -> Bool {
@@ -88,8 +96,39 @@ nonisolated final class InputCapture: @unchecked Sendable {
 
     func update(layout: DisplayLayout?) {
         lock.withLock {
+            normalLayout = layout
+            if engine.isCaptive { return }
             if layout == nil { returnToMac() }
             engine.layout = layout
+        }
+    }
+
+    /// サブモニターを全画面で表示している間の操作を始める。端では Mac に戻らず、Esc の長押しか returnToMac で戻る。
+    /// 表示中にモニターの構成が変わったときも、これを呼び直す。
+    func enterDisplay(_ monitor: WinMonitor, layout: DisplayLayout, park: CGPoint) -> Bool {
+        lock.withLock {
+            guard tap != nil, let send else { return false }
+            if engine.isCaptive {
+                engine.layout = layout
+                return true
+            }
+            returnToMac()
+            engine.layout = layout
+            let previous = displayPosition.flatMap { p in layout.monitors.contains { $0.frame.contains(p) } ? p : nil }
+            guard let p = engine.enter(at: previous ?? CGPoint(x: monitor.frame.midX, y: monitor.frame.midY)) else {
+                engine.layout = normalLayout
+                return false
+            }
+            engine.isCaptive = true
+            let current = CGEvent(source: nil)?.location ?? park
+            entryPoint = park
+            parkPoint = park
+            CursorControl.freeze(at: park)
+            noteWarp(from: current, to: park, at: ProcessInfo.processInfo.systemUptime)
+            scrollRemainder = .zero
+            send(.enter(x: Int(p.x), y: Int(p.y)))
+            onRemoteChange(true)
+            return true
         }
     }
 
@@ -104,7 +143,13 @@ nonisolated final class InputCapture: @unchecked Sendable {
     func returnToMac() {
         lock.withLock {
             guard engine.isRemote else { return }
+            if engine.isCaptive { displayPosition = engine.remotePosition }
             engine.reset()
+            if engine.isCaptive {
+                engine.isCaptive = false
+                engine.layout = normalLayout
+                escape.reset()
+            }
             finishRemote(at: entryPoint)
         }
     }
@@ -217,7 +262,28 @@ nonisolated final class InputCapture: @unchecked Sendable {
 
     private func handleKey(_ event: CGEvent, down: Bool) -> Bool {
         let code = UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
+        if code == Self.escapeCode, engine.isCaptive || !escape.isIdle {
+            let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+            // メニューを Esc で閉じたとき、押し続けた分を Windows に送らない
+            if down, isRepeat, escape.isIdle, pressedKeys[code] == nil { return true }
+            switch down ? escape.keyDown(hasModifiers: !pressedKeys.isEmpty, isRepeat: isRepeat) : escape.keyUp() {
+            case .swallow: return true
+            case .wait(let id):
+                DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + Self.holdDuration) { [weak self] in
+                    self?.escapeHeld(id)
+                }
+                return true
+            case .tap:
+                if let key = options.keyMap.winKey(for: code) {
+                    send?(.key(key, down: true))
+                    send?(.key(key, down: false))
+                }
+                return true
+            case .pass: break
+            }
+        }
         guard engine.isRemote else { return false }
+        if down { sendPendingEscape() }
         guard down else {
             // Mac にいる間に押されたキーなら、離したことも Mac に伝える
             guard let key = pressedKeys.removeValue(forKey: code) else { return false }
@@ -248,8 +314,22 @@ nonisolated final class InputCapture: @unchecked Sendable {
         return true
     }
 
+    private func escapeHeld(_ id: Int) {
+        lock.withLock {
+            if escape.expired(id) { returnToMac() }
+        }
+    }
+
+    /// Esc を押したまま別のキーが押されたら、長押しではなく同時押しとして扱う。
+    private func sendPendingEscape() {
+        guard escape.interrupt(), let key = options.keyMap.winKey(for: Self.escapeCode) else { return }
+        pressedKeys[Self.escapeCode] = key
+        send?(.key(key, down: true))
+    }
+
     private func handleModifier(_ event: CGEvent) -> Bool {
         guard engine.isRemote else { return false }
+        sendPendingEscape()
         let code = UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
         if code == KeyMap.capsLock, let key = options.keyMap.winKey(for: code) {
             send?(.key(key, down: true)) // 切り替わるたびに 1 回しか届かない

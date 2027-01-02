@@ -29,8 +29,21 @@ nonisolated final class PeerConnection: @unchecked Sendable {
         case fileRequest(FileRequest)
         /// Windows でファイルがコピーされた。
         case fileOffer(UInt32)
+        /// 仮想モニターの映像を送り始める。以後の映像とカーソルはこのモニターのもの。
+        case display(monitorID: String, width: Int, height: Int)
+        case displayFailed(String)
+        case media(MediaPacket)
+        case cursorMoved(CursorPosition)
+        /// Windows の音。形式は AudioFormat。
+        case audio(Data)
+        /// Windows で音声の機器を開けた。audio では取り込む出力先(isVirtual なら音は Mac だけから出る)、microphone ではアプリが選ぶマイク。
+        case audioStarted(device: String, isVirtual: Bool)
+        case audioFailed
         case closed(Failure)
     }
+
+    /// 映像と音声は入力を遅らせないよう、それぞれ別の接続でやり取りする。
+    enum Channel: String, Sendable { case main, display, audio, microphone }
 
     struct FileUnavailable: Error {}
 
@@ -45,6 +58,7 @@ nonisolated final class PeerConnection: @unchecked Sendable {
     private static let fileTimeout = 60.0
 
     private let queue = DispatchQueue(label: "windens.peer", qos: .userInteractive)
+    private let channel: Channel
     private let credential: Credential
     private let clientID: String
     private let clientName: String
@@ -60,6 +74,7 @@ nonisolated final class PeerConnection: @unchecked Sendable {
     private var isReady = false
     private var isClosed = false
     private var lastReceived = DispatchTime.now()
+    private var lastTransfer: DispatchTime?
     private var timer: DispatchSourceTimer?
     private var incoming = ClipboardReceiver()
     private var outgoing: (content: ClipboardContent, offset: Int)?
@@ -68,9 +83,13 @@ nonisolated final class PeerConnection: @unchecked Sendable {
     private var isSendingChunk = false
     private var pendingFiles: [UInt32: PendingFile] = [:]
     private var nextFileRequest: UInt32 = 1
+    private var media = MediaReceiver()
+    private var features: Set<String> = []
+    private var unsentAudio = 0
 
-    init(host: String, port: UInt16, credential: Credential, clientID: String, clientName: String,
+    init(host: String, port: UInt16, channel: Channel = .main, credential: Credential, clientID: String, clientName: String,
          onEvent: @escaping @Sendable (Event) -> Void) {
+        self.channel = channel
         self.credential = credential
         self.clientID = clientID
         self.clientName = clientName
@@ -111,6 +130,19 @@ nonisolated final class PeerConnection: @unchecked Sendable {
             timer.setEventHandler { [weak self] in self?.tick() }
             timer.resume()
             self.timer = timer
+        }
+    }
+
+    /// 有線(LAN アダプタ)を通っているか。
+    var usesWiredInterface: Bool { connection.currentPath?.usesInterfaceType(.wiredEthernet) ?? false }
+
+    /// クリップボードやファイルを最近やり取りしたか。貼り付け中は要求の合間があるので、少し余裕を見る。
+    func isTransferring() async -> Bool {
+        await withCheckedContinuation { done in
+            queue.async { [self] in
+                let recent = lastTransfer.map { Double(DispatchTime.now().uptimeNanoseconds - $0.uptimeNanoseconds) / 1e9 < 10 } ?? false
+                done.resume(returning: recent || isSendingChunk || !pendingFiles.isEmpty)
+            }
         }
     }
 
@@ -165,6 +197,48 @@ nonisolated final class PeerConnection: @unchecked Sendable {
 
     func readFile(offer: UInt32, index: Int, offset: Int64, length: Int) async throws -> Data {
         try await requestFile(.fileRead, offer, Wire.int32(index) + Wire.int64(offset) + Wire.int32(length), limit: length)
+    }
+
+    /// Windows がその接続に対応しているか。認証が済むまでは false。
+    func supports(_ channel: Channel) async -> Bool {
+        await withCheckedContinuation { done in
+            queue.async { [self] in done.resume(returning: isReady && features.contains(channel.rawValue)) }
+        }
+    }
+
+    func requestDisplay(width: Int, height: Int, megabits: Int) {
+        sendControl(ControlMessage(t: "display", width: width, height: height, megabits: megabits))
+    }
+
+    /// 見えていない間は、仮想モニターを残したまま映像だけを止めてもらう。
+    func setDisplayVisible(_ visible: Bool) { sendControl(ControlMessage(t: "display-visible", enabled: visible)) }
+    func requestKeyframe() { sendControl(ControlMessage(t: "keyframe")) }
+
+    /// 仮想モニターを外してもらってから切断する。
+    func endDisplay() {
+        queue.async { [self] in
+            guard !isClosed else { return }
+            guard isReady, let frame = try? Wire.frame(ControlMessage(t: "display-end")) else { return shutDown() }
+            connection.send(content: frame, completion: .contentProcessed { [weak self] _ in self?.cancel() })
+        }
+    }
+
+    /// マイクの音を送る。形式は AudioFormat。回線が詰まっている間の分は、遅れて届かないように捨てる。
+    func sendAudio(_ data: Data) {
+        queue.async { [self] in
+            guard isReady, !data.isEmpty, unsentAudio < 10 else { return }
+            unsentAudio += 1
+            connection.send(content: Wire.frame(.audioData, data), completion: .contentProcessed { [weak self] error in
+                self?.unsentAudio -= 1
+                if error != nil { self?.close(.lost) }
+            })
+        }
+    }
+
+    private func sendControl(_ message: ControlMessage) {
+        queue.async { [self] in
+            if isReady, let frame = try? Wire.frame(message) { sendFrame(frame) }
+        }
     }
 
     private func requestFile(_ type: FrameType, _ offer: UInt32, _ body: Data, limit: Int) async throws -> Data {
@@ -227,6 +301,7 @@ nonisolated final class PeerConnection: @unchecked Sendable {
     private func sendNextChunk() {
         guard !isSendingChunk, !isClosed, let frame = nextChunk() else { return }
         isSendingChunk = true
+        lastTransfer = .now()
         connection.send(content: frame, completion: .contentProcessed { [weak self] error in
             guard let self else { return }
             self.isSendingChunk = false
@@ -275,6 +350,10 @@ nonisolated final class PeerConnection: @unchecked Sendable {
 
     private func handle(_ frame: (type: FrameType, payload: Data)) throws {
         switch frame.type {
+        case .clipboardStart, .clipboardData, .fileList, .fileRead, .fileData: lastTransfer = .now()
+        default: break
+        }
+        switch frame.type {
         case .clipboardStart where isReady: return try incoming.start(frame.payload)
         case .clipboardData where isReady:
             if let content = try incoming.append(frame.payload) { onEvent(.clipboard(content)) }
@@ -285,6 +364,14 @@ nonisolated final class PeerConnection: @unchecked Sendable {
             guard frame.payload.count == 4 else { throw FileRequest.Malformed() }
             return onEvent(.fileOffer(frame.payload.reduce(0) { $0 << 8 | UInt32($1) }))
         case .fileData where isReady: return try receiveFile(frame.payload)
+        case .mediaStart where isReady: return try media.start(frame.payload)
+        case .mediaData where isReady:
+            guard let packet = try media.append(frame.payload) else { return }
+            // 受け取り終えたことを伝えると、次のフレームが作られる
+            if case .video = packet.kind { sendFrame(Wire.frame(.mediaAck)) }
+            return onEvent(.media(packet))
+        case .cursorMove where isReady: return onEvent(.cursorMoved(try CursorPosition(frame.payload)))
+        case .audioData where isReady && frame.payload.count % AudioFormat.frameSize == 0: return onEvent(.audio(frame.payload))
         case .json: break
         default: return
         }
@@ -294,6 +381,8 @@ nonisolated final class PeerConnection: @unchecked Sendable {
             guard message.version == Wire.version, let id = message.id, let nonce = message.nonce, nonce.count == 32,
                   let certHash else { return close(.incompatible) }
             server = (id, message.name ?? id, nonce)
+            features = Set(message.features ?? [])
+            if channel != .main, !features.contains(channel.rawValue) { return close(.incompatible) }
             let key: Data, mode: String
             switch credential {
             case .code(let code):
@@ -307,7 +396,8 @@ nonisolated final class PeerConnection: @unchecked Sendable {
             self.key = key
             sendFrame(try Wire.frame(ControlMessage(
                 t: "auth", version: Wire.version, id: clientID, name: clientName, nonce: clientNonce, mode: mode,
-                proof: Wire.proof(key: key, role: "client", certHash: certHash, serverNonce: nonce, clientNonce: clientNonce))))
+                proof: Wire.proof(key: key, role: "client", certHash: certHash, serverNonce: nonce, clientNonce: clientNonce),
+                channel: channel == .main ? nil : channel.rawValue)))
         case "ok" where !isReady:
             guard let server, let key, let certHash, let proof = message.proof,
                   Wire.verify(proof, key: key, role: "server", certHash: certHash, serverNonce: server.nonce, clientNonce: clientNonce)
@@ -326,6 +416,15 @@ nonisolated final class PeerConnection: @unchecked Sendable {
         case "monitors" where isReady:
             let valid = (message.monitors ?? []).filter { $0.width > 0 && $0.height > 0 }
             onEvent(.monitors(valid))
+        case "display" where isReady:
+            guard let id = message.id, let width = message.width, let height = message.height, width > 0, height > 0 else { return }
+            onEvent(.display(monitorID: id, width: width, height: height))
+        case "display-error" where isReady:
+            onEvent(.displayFailed(message.error ?? ""))
+        case "audio" where isReady:
+            onEvent(.audioStarted(device: message.name ?? "", isVirtual: message.enabled ?? false))
+        case "audio-error" where isReady:
+            onEvent(.audioFailed)
         default:
             break
         }

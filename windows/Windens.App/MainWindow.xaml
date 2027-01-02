@@ -3,11 +3,14 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Windens" Width="440" SizeToContent="Height" ResizeMode="CanMinimize"
         WindowStartupLocation="CenterScreen" FontFamily="Yu Gothic UI" FontSize="14">
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
     <StackPanel Margin="24">
         <TextBlock x:Name="StatusText" FontSize="20" FontWeight="SemiBold" TextWrapping="Wrap" />
-        <TextBlock x:Name="AddressText" Foreground="#555" Margin="0,6,0,20" TextWrapping="Wrap" />
+        <TextBlock x:Name="AddressText" Foreground="#555" Margin="0,6,0,0" TextWrapping="Wrap" />
+        <TextBlock x:Name="DirectHint" Foreground="#555" Margin="0,6,0,0" TextWrapping="Wrap" Visibility="Collapsed"
+                   Text="LANケーブルの直結でMacとつながらないときは、「Windows セキュリティ &gt; ファイアウォールとネットワーク保護 &gt; ファイアウォールによるアプリケーションの許可」で、Windensの「パブリック」にもチェックを入れてください。" />
 
-        <TextBlock Text="ペアリング" FontWeight="SemiBold" />
+        <TextBlock Text="ペアリング" FontWeight="SemiBold" Margin="0,20,0,0" />
         <StackPanel x:Name="CodePanel" Margin="0,6,0,0">
             <TextBlock Text="Macのアプリに次のコードを入力してください(5分間有効)" TextWrapping="Wrap" />
             <TextBlock x:Name="CodeText" FontFamily="Consolas" FontSize="34" Margin="0,6" />
@@ -27,6 +30,26 @@
             </ItemsControl.ItemTemplate>
         </ItemsControl>
 
+        <TextBlock Text="サブモニター" FontWeight="SemiBold" Margin="0,20,0,0" />
+        <TextBlock x:Name="DisplayText" Margin="0,6,0,0" TextWrapping="Wrap" />
+        <TextBlock x:Name="DisplayError" Foreground="#B00020" Margin="0,6,0,0" TextWrapping="Wrap" Visibility="Collapsed" />
+        <Button x:Name="DisplayButton" HorizontalAlignment="Left" Padding="12,5" Margin="0,6,0,0" Click="SetUpDisplay" />
+        <CheckBox x:Name="KeepDisplayCheck" Content="使っていない間も仮想モニターをつないだままにする" Margin="0,8,0,0" Click="ToggleKeepDisplay" />
+
+        <TextBlock Text="音声" FontWeight="SemiBold" Margin="0,20,0,0" />
+        <TextBlock x:Name="AudioText" Margin="0,6,0,0" TextWrapping="Wrap" />
+        <TextBlock x:Name="AudioError" Foreground="#B00020" Margin="0,6,0,0" TextWrapping="Wrap" Visibility="Collapsed" />
+        <Button x:Name="AudioButton" HorizontalAlignment="Left" Padding="12,5" Margin="0,6,0,0" Click="SetUpAudio" />
+        <TextBlock Text="Macで鳴らす出力先" Margin="0,8,0,0" />
+        <ComboBox x:Name="AudioDeviceBox" DisplayMemberPath="Name" Margin="0,4,0,0" SelectionChanged="SelectAudioDevice" />
+
+        <TextBlock Text="マイク" FontWeight="SemiBold" Margin="0,20,0,0" />
+        <TextBlock x:Name="MicText" Margin="0,6,0,0" TextWrapping="Wrap" />
+        <TextBlock x:Name="MicError" Foreground="#B00020" Margin="0,6,0,0" TextWrapping="Wrap" Visibility="Collapsed" />
+        <Button x:Name="MicButton" HorizontalAlignment="Left" Padding="12,5" Margin="0,6,0,0" Click="SetUpMicrophone" />
+        <TextBlock Text="マイクに使う仮想ケーブル" Margin="0,8,0,0" />
+        <ComboBox x:Name="MicDeviceBox" DisplayMemberPath="Name" Margin="0,4,0,0" SelectionChanged="SelectMicrophoneDevice" />
+
         <TextBlock Text="管理者画面の操作" FontWeight="SemiBold" Margin="0,20,0,0" />
         <TextBlock x:Name="ElevatedText" Margin="0,6,0,0" TextWrapping="Wrap" />
         <TextBlock x:Name="ElevatedError" Foreground="#B00020" Margin="0,6,0,0" TextWrapping="Wrap" Visibility="Collapsed" />
@@ -35,4 +58,5 @@
         <CheckBox x:Name="StartupCheck" Content="Windowsの起動時に自動で開始する" Margin="0,20,0,0" Click="ToggleStartup" />
         <TextBlock Text="ウィンドウを閉じてもタスクトレイで動作し続けます。" Foreground="#555" Margin="0,10,0,0" TextWrapping="Wrap" />
     </StackPanel>
+    </ScrollViewer>
 </Window>

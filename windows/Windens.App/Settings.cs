@@ -15,6 +15,9 @@ internal sealed class Settings : IPairingStore
     private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private static readonly string Folder =
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Windens");
+    public static readonly string DisplayPath = Path.Combine(Folder, "display.json");
+    public static readonly string AudioPath = Path.Combine(Folder, "audio.json");
+    public static readonly string MicrophonePath = Path.Combine(Folder, "microphone.json");
     private static readonly string SecretsPath = Path.Combine(Folder, "secrets.bin");
 
     private Secrets _secrets;

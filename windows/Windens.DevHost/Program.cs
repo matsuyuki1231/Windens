@@ -11,7 +11,7 @@ MonitorInfo[] monitors =
     new("1", "DISPLAY1", 0, 0, 1920, 1080, 1, true),
     new("2", "DISPLAY2", 1920, 0, 2560, 1440, 1.25, false),
 ];
-using var server = new WindensServer(new ServerIdentity("dev-host", "DevHost", cert), pairing, new ConsoleSink(), () => monitors, port, new EchoClipboard());
+using var server = new WindensServer(new ServerIdentity("dev-host", "DevHost", cert), pairing, new ConsoleSink(), () => monitors, port, new EchoClipboard(), new FakeDisplay(), new FakeAudio(), new FakeMicrophone());
 server.Log += m => Say($"log {m}");
 server.Start();
 Say($"port {server.Port}");
@@ -76,4 +76,103 @@ sealed class ConsoleSink : IInputSink
     public void Button(int button, bool down) => Console.WriteLine($"button {button} {down}");
     public void Wheel(int dx, int dy) => Console.WriteLine($"wheel {dx} {dy}");
     public void Key(KeyCode key, bool down) => Console.WriteLine($"key {key.Code:x} ext={key.Extended} vk={key.IsVirtualKey} {down}");
+}
+
+/// 送ったフレームの番号を中身に書くだけの画面。
+sealed class FakeDisplay : IDisplaySource
+{
+    public IDisplayStream Open(DisplayRequest request)
+    {
+        Console.WriteLine($"display open {request.Width}x{request.Height} {request.Megabits}Mbps");
+        if (request.Width == 666) throw new DisplayException(DisplayException.NoDriver);
+        return new Stream(request);
+    }
+
+    public void Release() => Console.WriteLine("display released");
+
+    private sealed class Stream(DisplayRequest request) : IDisplayStream
+    {
+        private int _count;
+        public string MonitorId => "9";
+        public int Width => request.Width;
+        public int Height => request.Height;
+
+        public DisplayUpdate Read(bool forceKey)
+        {
+            Thread.Sleep(2);
+            var isKey = forceKey || _count == 0;
+            var data = new byte[100_000];
+            BitConverter.TryWriteBytes(data, _count);
+            var media = new List<MediaPacket> { new(MediaKind.Video, Width, Height, data, isKey, true) };
+            if (_count == 0) media.Add(new(MediaKind.Cursor, 2, 1, [1, 2, 3, 4, 5, 6, 7, 8]));
+            if (isKey) Console.WriteLine($"display key {_count}");
+            _count++;
+            return new DisplayUpdate(media, new CursorPosition(true, -3, _count));
+        }
+
+        public void Dispose() => Console.WriteLine($"display closed after {_count}");
+    }
+}
+
+/// 番号を振った音を 10 ミリ秒ずつ流す。最初の 1 回は開けず、100 個目で出力先が変わる。
+sealed class FakeAudio : IAudioSource
+{
+    private int _opened;
+
+    public IAudioStream Open()
+    {
+        _opened++;
+        Console.WriteLine($"audio open {_opened}");
+        if (_opened == 1) throw new AudioException("まだ開けない");
+        return new Stream(_opened == 2);
+    }
+
+    private sealed class Stream(bool isVirtual) : IAudioStream
+    {
+        private int _count;
+        public string Name => isVirtual ? "Windens" : "スピーカー";
+        public bool IsVirtual => isVirtual;
+
+        public ReadOnlyMemory<byte> Read()
+        {
+            Thread.Sleep(10);
+            if (isVirtual && _count == 100) throw new AudioException("出力先が変わった");
+            // 大きな塊は分けて送られる
+            var data = new byte[_count == 0 ? 10_000 : 1920];
+            BitConverter.TryWriteBytes(data, _count++);
+            return data;
+        }
+
+        public void Dispose() => Console.WriteLine($"audio closed after {_count}");
+    }
+}
+
+/// 届いた音の大きさの最大値を、0.1 秒分ごとに書く。
+sealed class FakeMicrophone : IMicrophoneSink
+{
+    public IMicrophoneStream Open()
+    {
+        Console.WriteLine("mic open");
+        return new Stream();
+    }
+
+    private sealed class Stream : IMicrophoneStream
+    {
+        private readonly float[] _samples = new float[960];
+        private float _peak;
+        private int _count;
+        public string Name => "Windens マイク";
+
+        public void Write(AudioBuffer buffer)
+        {
+            Thread.Sleep(10);
+            buffer.Read(_samples);
+            _peak = Math.Max(_peak, _samples.Max());
+            if (++_count % 10 != 0) return;
+            Console.WriteLine($"mic peak {_peak:0.0}");
+            _peak = 0;
+        }
+
+        public void Dispose() => Console.WriteLine("mic closed");
+    }
 }
